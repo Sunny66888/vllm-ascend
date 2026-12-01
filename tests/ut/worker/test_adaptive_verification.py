@@ -488,8 +488,10 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
 
     # Substitute only the device-ranking kernel and async transfer. The real
     # reallocation method must broadcast counts before building both offsets.
-    rank_drafts = Mock(side_effect=lambda probs, mapping, counts, budget, scratch: counts.copy_(torch.tensor([3, 0])))
-    monkeypatch.setattr(adaptive, "assign_draft_token_budget", rank_drafts)
+    rank_drafts = Mock(
+        side_effect=lambda probs, stride, mapping, counts, *args, **kwargs: counts.copy_(torch.tensor([3, 0]))
+    )
+    monkeypatch.setattr(adaptive, "_assign_draft_token_budget_kernel", Mock(__getitem__=Mock(return_value=rank_drafts)))
     monkeypatch.setattr(adaptive, "async_tensor_h2d", lambda value, out: out.copy_(torch.as_tensor(value)))
     logits, queries, actual_budget, admitted = manager.reallocate_drafts(["a", "b"], torch.tensor([0, 1]))
     expected_offsets = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
@@ -498,6 +500,98 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     assert actual_budget == budget
     assert admitted is None
     assert rank_drafts.call_count == tp_group.broadcast.call_count == pcp_group.broadcast.call_count == int(budget == 3)
+
+
+@pytest.mark.parametrize("budget", [0, 3, 6])
+def test_legacy_av_agrees_before_offsets_and_admitted_copy(budget):
+    """Older main must use the leader's total and counts before any consumer."""
+    group = Mock()
+    group.broadcast_object.return_value = budget
+    group.broadcast.side_effect = lambda counts, src: counts.copy_(torch.tensor([1, 2]))
+    module = SimpleNamespace(get_tp_group=lambda: group)
+    rank_drafts = Mock(side_effect=lambda probs, mapping, counts, budget, scratch: counts.copy_(torch.tensor([3, 0])))
+    module.assign_draft_token_budget = rank_drafts
+
+    class LegacyManager:
+        def get_num_tokens(self, scheduled, drafts):
+            self._batch_budget = {"a": 3, "b": 3}, {"a": 1, "b": 1}, 6
+            return 8
+
+        def reallocate_drafts(self):
+            _, non_drafts, admitted_budget = self._batch_budget
+            capacities = torch.full((2,), 3) if admitted_budget else torch.zeros(2, dtype=torch.int64)
+            if 0 < admitted_budget < 6:
+                module.assign_draft_token_budget(None, None, capacities, admitted_budget, None)
+            self._cu_num_logits = torch.cat((torch.zeros(1, dtype=torch.int64), (capacities + 1).cumsum(0)))
+            self.query_start_loc = torch.cat(
+                (torch.zeros(1, dtype=torch.int64), (capacities + torch.tensor(list(non_drafts.values()))).cumsum(0))
+            )
+            return self._cu_num_logits, self.query_start_loc, capacities.clone()
+
+    module.AdaptiveVerificationManager = LegacyManager
+    adaptive_patch._install_legacy_agreement(module)
+    first_get, first_reallocate = LegacyManager.get_num_tokens, LegacyManager.reallocate_drafts
+    adaptive_patch._install_legacy_agreement(module)
+    assert LegacyManager.get_num_tokens is first_get
+    assert LegacyManager.reallocate_drafts is first_reallocate
+
+    # Warmup shares the kernel entry point, without the reallocation context.
+    module.assign_draft_token_budget(None, None, torch.zeros(2, dtype=torch.int64), 3, None)
+    group.broadcast.assert_not_called()
+    manager = LegacyManager()
+    assert manager.get_num_tokens({}, {}) == 2 + budget
+    logits, queries, admitted = manager.reallocate_drafts()
+    expected = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
+    assert logits.tolist() == queries.tolist() == expected
+    assert admitted.tolist() == {0: [0, 0], 3: [1, 2], 6: [3, 3]}[budget]
+    group.broadcast_object.assert_called_once_with(6, src=0)
+    assert group.broadcast.call_count == int(budget == 3)
+
+
+def test_legacy_av_restores_kernel_context_after_failure():
+    group = Mock()
+    rank_drafts = Mock(side_effect=RuntimeError("ranking failed"))
+    module = SimpleNamespace(get_tp_group=lambda: group, assign_draft_token_budget=rank_drafts)
+
+    class LegacyManager:
+        def get_num_tokens(self):
+            return module.get_tp_group().broadcast_object(1, src=0)
+
+        def reallocate_drafts(self):
+            module.assign_draft_token_budget(None, None, None, 1, None)
+
+    module.AdaptiveVerificationManager = LegacyManager
+    adaptive_patch._install_legacy_agreement(module)
+    with pytest.raises(RuntimeError, match="ranking failed"):
+        LegacyManager().reallocate_drafts()
+    rank_drafts.side_effect = None
+    rank_drafts.return_value = "warmup result"
+    assert module.assign_draft_token_budget(None, None, None, 1, None) == "warmup result"
+    group.broadcast.assert_not_called()
+
+
+def test_native_av_agreement_is_not_wrapped():
+    """Current upstream collectives must not run twice after patch/reload."""
+    group = Mock()
+    group.broadcast_object.return_value = 3
+    module = SimpleNamespace(get_tp_group=lambda: group, assign_draft_token_budget=Mock())
+
+    class NativeManager:
+        def get_num_tokens(self):
+            return module.get_tp_group().broadcast_object(6, src=0)
+
+        def reallocate_drafts(self, capacities):
+            module.get_tp_group().broadcast(capacities, src=0)
+
+    module.AdaptiveVerificationManager = NativeManager
+    original = NativeManager.get_num_tokens, NativeManager.reallocate_drafts, module.assign_draft_token_budget
+    adaptive_patch._install_legacy_agreement(module)
+    adaptive_patch._install_legacy_agreement(module)
+    assert original == (NativeManager.get_num_tokens, NativeManager.reallocate_drafts, module.assign_draft_token_budget)
+    manager = NativeManager()
+    assert manager.get_num_tokens() == 3
+    manager.reallocate_drafts(torch.tensor([1, 2]))
+    assert group.broadcast_object.call_count == group.broadcast.call_count == 1
 
 
 def test_adaptive_verification_without_pcp_preserves_tp_group(monkeypatch):

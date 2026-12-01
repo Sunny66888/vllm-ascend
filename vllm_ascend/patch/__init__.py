@@ -1322,10 +1322,16 @@
 #       adapter. Existing curve, scalar-budget and device-count broadcasts all
 #       use it; with PCP1 it returns the original TP group. Factory signatures,
 #       budget kernels and admitted-count D2H ordering remain upstream-owned.
+#       Older main snapshots without budget/count agreement receive wrappers:
+#       agree the selected total before compaction, and broadcast ranked counts
+#       before offsets and D2H. A context-local scope excludes kernel warmup and
+#       concurrent unrelated calls; newer methods retain their native hooks.
 #    Related PR (if no, explain why):
 #       Ascend-only adaptation to unmodified vLLM main; no upstream PR yet.
 #    Future Plan:
-#       Remove when upstream AV agreement includes PCP. Keep regression tests
+#       Remove legacy wrappers once supported vLLM versions have both hooks;
+#       remove the group adapter when upstream AV agreement includes PCP.
+#       Keep regression tests
 #       guarding all three synchronization points until then.
 #
 # ** 34. File: worker/patch_worker_profiler.py **
