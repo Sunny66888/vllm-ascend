@@ -844,25 +844,34 @@ def test_v2_quant_flashmla_draft_cache_views(monkeypatch, mode, dtype, head_size
     group = AttentionGroup(backend=AscendMLABackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
     cache = attn_utils._reshape_kv_cache_v2([group], raw, "fp8", [128], {}, cache_config)[name]
 
-    # Exercise the actual PA_NZ views, including a page beyond the first
-    # manager block. Nothing outside its payload should change.
-    slot = backing.view(6, slot_bytes)[4]
+    # Exercise a kernel page beyond the first manager block.
     if mode == 2:
         nope, rope = cache
         assert nope.shape == (6, 128, 1, 512) and nope.dtype == torch.int8
         assert rope.shape == (6, 128, 1, 64) and rope.dtype == torch.bfloat16
-        assert nope.stride(0) == 2 * rope.stride(0) == slot_bytes
+        assert nope.is_contiguous() and rope.is_contiguous()
+        assert nope.data_ptr() == backing.data_ptr()
+        assert rope.data_ptr() == backing.data_ptr() + nope.nbytes
         nope.view(6, 1, 16, 128, 32)[4].fill_(-1)
         rope.view(6, 1, 4, 128, 16)[4].fill_(0.5)
-        assert torch.all(slot[: 128 * 512] == -1)
-        assert torch.all(slot[128 * 512 : 128 * head_size].view(torch.bfloat16) == 0.5)
+        expected = torch.full_like(backing, 42)
+        expected[: nope.nbytes].view(6, -1)[4].fill_(-1)
+        expected[nope.nbytes : nope.nbytes + rope.nbytes].view(torch.bfloat16).view(6, -1)[4].fill_(0.5)
+        assert torch.equal(backing, expected)
+        if paired:
+            shared = replace(descriptor, layers=[name, "target"], layer_stride=0)
+            with pytest.raises(ValueError, match="private cache slice"):
+                attn_utils._reshape_kv_cache_v2(
+                    [group], raw, "fp8", [128], {}, replace(cache_config, kv_cache_tensors=[shared])
+                )
     else:
         assert cache.shape == (6, 128, 1, 576) and cache.dtype == torch.uint8
         assert cache.stride(0) == slot_bytes
         cache[4].fill_(255)
+        slot = backing.view(6, slot_bytes)[4]
         assert torch.all(slot[: 128 * head_size] == -1)
-    assert torch.all(backing[: 4 * slot_bytes] == 42)
-    assert torch.all(backing[4 * slot_bytes + 128 * head_size :] == 42)
+        assert torch.all(backing[: 4 * slot_bytes] == 42)
+        assert torch.all(backing[4 * slot_bytes + 128 * head_size :] == 42)
 
 
 def test_v2_zeroer_constructs_component_zeroers(monkeypatch):

@@ -135,15 +135,17 @@ def test_context_and_decode_share_quantized_pages(monkeypatch, mode):
     monkeypatch.setattr(mla_v1.torch_npu, "npu_scatter_pa_kv_cache", scatter, raising=False)
     monkeypatch.setattr(mla_v1.DeviceOperator, "reshape_and_cache", scatter, raising=False)
     if mode == 2:
-        raw = torch.zeros(2, 128 * 640 + 256, dtype=torch.int8)
-        caches = (raw[:, :65536].view(2, 128, 1, 512), raw[:, 65536:81920].view(torch.bfloat16).view(2, 128, 1, 64))
+        raw = torch.zeros(2 * (128 * 640 + 256), dtype=torch.int8)
+        latent, rope, padding = raw.split((2 * 128 * 512, 2 * 128 * 64 * 2, 512))
+        caches = (latent.view(2, 128, 1, 512), rope.view(torch.bfloat16).view(2, 128, 1, 64))
     else:
         raw = torch.zeros(2, 128 * 576 + 256, dtype=torch.uint8)
+        padding = raw[:, -256:]
         caches = raw[:, :-256].view(2, 128, 1, 576).split((512, 64), dim=-1)
     rows = torch.arange(1, 5, dtype=torch.bfloat16).view(4, 1).expand(4, 576).clone()
     impl.exec_kv_prefill(rows[:2], None, None, caches, torch.tensor([127, -1]), return_bf16_kv=False)
     impl.exec_kv_decode(rows[2:], None, None, caches, torch.tensor([128, -1]))
-    assert not raw[:, -256:].any()
+    assert not padding.any()
     if mode == 2:
         latent, rope = mla_v1._int8_mla_cache_views(caches)
         assert latent.data_ptr() == raw.data_ptr() and rope.data_ptr() == caches[1].data_ptr()
@@ -154,6 +156,14 @@ def test_context_and_decode_share_quantized_pages(monkeypatch, mode):
         assert (caches[0][0, 127] == 132).all() and (caches[0][1, 0] == 140).all()
         assert (caches[1][0, 127] == 129).all() and (caches[1][1, 0] == 131).all()
         assert not caches[0][-1, -1].any()
+
+
+def test_int8_mla_rejects_interleaved_pages():
+    raw = torch.empty(2, 128 * 640, dtype=torch.int8)
+    latent, rope = raw.split((128 * 512, 128 * 64 * 2), dim=1)
+    caches = (latent.view(2, 128, 1, 512), rope.view(torch.bfloat16).view(2, 128, 1, 64))
+    with pytest.raises(ValueError, match="contiguous"):
+        mla_v1._int8_mla_cache_views(caches)
 
 
 @pytest.mark.parametrize("mode", [0, 2])

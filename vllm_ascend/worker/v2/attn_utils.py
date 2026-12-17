@@ -2017,8 +2017,6 @@ def _reshape_kv_cache_v2(
                 if attn_impl.use_flashmla:
                     mode = getattr(attn_impl, "quant_flashmla_mode", None)
                     if mode == QuantFlashMLAConfig.INT8_QUANT_MODE:
-                        # A3 PA_NZ stores INT8 NoPE then BF16 RoPE in each
-                        # kernel slot. Only the leading stride includes padding.
                         row_bytes = nope_dim + rope_dim * get_dtype_size(torch.bfloat16)
                         if (
                             kv_cache_spec.dtype != torch.int8
@@ -2026,11 +2024,18 @@ def _reshape_kv_cache_v2(
                             or kernel_block_size != FLASHMLA_BLOCK_SIZE
                         ):
                             raise ValueError(f"Invalid INT8 QuantFlashMLA cache spec for {layer_name}.")
-                        kv_caches[layer_name] = create_cache_component_views(
+                        # A3 ScatterPaKvCache and QuantFlashMla address each PA_NZ
+                        # plane by its packed block size. Interleaving pages corrupts
+                        # adjacent blocks. Keep padding at the end of the layer slice.
+                        if isinstance(raw_cache, torch.Tensor) and any(
+                            desc.layer_stride == 0 and len(desc.layers) > 1 and layer_name in desc.layers
+                            for desc in kv_cache_config.kv_cache_tensors
+                        ):
+                            raise ValueError(f"INT8 QuantFlashMLA requires a private cache slice for {layer_name}.")
+                        kv_caches[layer_name] = create_contiguous_cache_component_views(
                             single_raw_mla_cache,
                             ((*component_shape, nope_dim), (*component_shape, rope_dim)),
                             (torch.int8, torch.bfloat16),
-                            slot_bytes,
                         )
                         continue
 

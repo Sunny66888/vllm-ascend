@@ -125,12 +125,10 @@ def _int8_mla_cache_views(kv_cache):
         or rope.ndim != 4
         or latent.shape[1:] != (FLASHMLA_BLOCK_SIZE, 1, FLASHMLA_V_DIM)
         or rope.shape != (*latent.shape[:3], FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
-        or latent.stride(1) != latent.shape[-1]
-        or rope.stride(1) != rope.shape[-1]
-        or latent.stride(-1) != 1
-        or rope.stride(-1) != 1
+        or not latent.is_contiguous()
+        or not rope.is_contiguous()
     ):
-        raise ValueError("Expected split INT8/BF16 MLA pages with dense 512/64 components and block size 128")
+        raise ValueError("Expected contiguous INT8/BF16 MLA planes with 512/64 components and block size 128")
     blocks = latent.shape[0]
     return (
         latent.view(blocks, 1, FLASHMLA_V_DIM // 32, FLASHMLA_BLOCK_SIZE, 32),
