@@ -72,6 +72,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.flashmla import FLASHMLA_BLOCK_SIZE, QuantFlashMLAConfig
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -912,8 +913,8 @@ def _uses_single_raw_mla_cache(
         # preprocessing contract. Keep their allocation compatible with it.
         return False
     if getattr(impl, "use_flashmla", False):
-        # The external reader retains its fused-cache contract, including
-        # DCP. Native FIA continues to follow the dependency's exclusions.
+        # Both fused and split-RoPE FlashMLA views use one raw allocation.
+        # The target model's SFA settings do not determine the draft layout.
         return True
     if enable_sfa(vllm_config):
         return False
@@ -1130,9 +1131,6 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[layer_name] = raw_tensor
             continue
 
-        example_layer_name = shared_names[0]
-        example_spec = layer_kv_cache_spec[example_layer_name]
-
         # extract_hidden_states dumps are live at the same time as the target
         # model's Attention/Mamba caches. Keep HiddenStateCacheSpec off the
         # #51718 hybrid backing so float32 SSM writes cannot overlay bfloat16
@@ -1207,6 +1205,23 @@ def _allocate_kv_cache(
             for layer_name in shared_names:
                 kv_cache_raw_tensors[layer_name] = tensor
             continue
+
+        # A dense draft can share a descriptor with target layers that
+        # still need separate K/V allocations. Resolve the reader per layer.
+        remaining_layers = []
+        for layer_name in shared_names:
+            layer_spec = layer_kv_cache_spec[layer_name]
+            if _uses_single_raw_mla_cache(vllm_config, layer_name, layer_spec):
+                raw_size = kv_cache_config.num_blocks * layer_spec.page_size_bytes
+                kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
+            else:
+                remaining_layers.append(layer_name)
+        if not remaining_layers:
+            continue
+
+        shared_names = remaining_layers
+        example_layer_name = shared_names[0]
+        example_spec = layer_kv_cache_spec[example_layer_name]
         assert isinstance(example_spec, AttentionSpec)
 
         if isinstance(example_spec, AscendSFAIndexerCacheSpec):
@@ -1249,15 +1264,6 @@ def _allocate_kv_cache(
                         _allocate_int8_cache_tensor(k_tensor_size, alignment, device),
                     )
 
-            continue
-
-        if all(
-            _uses_single_raw_mla_cache(vllm_config, layer_name, layer_kv_cache_spec[layer_name])
-            for layer_name in shared_names
-        ):
-            for layer_name in shared_names:
-                raw_size = kv_cache_config.num_blocks * layer_kv_cache_spec[layer_name].page_size_bytes
-                kv_cache_raw_tensors[layer_name] = (_allocate_int8_cache_tensor(raw_size, alignment, device),)
             continue
 
         # vLLM #51718 packs all group layers into one tensor on main; the
@@ -1991,7 +1997,13 @@ def _reshape_kv_cache_v2(
             single_raw_mla_cache = get_single_raw_mla_backing(raw_cache)
 
             if single_raw_mla_cache is not None and _uses_single_raw_mla_cache(vllm_config, layer_name, kv_cache_spec):
-                kernel_blocks_per_manager = kv_cache_spec.block_size // kernel_block_size
+                kernel_blocks_per_manager, remainder = divmod(kv_cache_spec.block_size, kernel_block_size)
+                if (
+                    not kernel_blocks_per_manager
+                    or remainder
+                    or kv_cache_spec.page_size_bytes % kernel_blocks_per_manager
+                ):
+                    raise ValueError(f"MLA cache page for {layer_name} must split into whole kernel slots.")
                 slot_bytes = kv_cache_spec.page_size_bytes // kernel_blocks_per_manager
                 component_shape = (
                     kv_cache_config.num_blocks * kernel_blocks_per_manager,
@@ -2003,8 +2015,28 @@ def _reshape_kv_cache_v2(
 
                 attn_impl = vllm_config.compilation_config.static_forward_context[layer_name].impl
                 if attn_impl.use_flashmla:
-                    # FlashMLA consumes one token-fused tensor with
-                    # [nope | rope] in the trailing 576 lanes of every token.
+                    mode = getattr(attn_impl, "quant_flashmla_mode", None)
+                    if mode == QuantFlashMLAConfig.INT8_QUANT_MODE:
+                        # A3 PA_NZ stores INT8 NoPE then BF16 RoPE in each
+                        # kernel slot. Only the leading stride includes padding.
+                        row_bytes = nope_dim + rope_dim * get_dtype_size(torch.bfloat16)
+                        if (
+                            kv_cache_spec.dtype != torch.int8
+                            or kv_cache_spec.head_size != row_bytes
+                            or kernel_block_size != FLASHMLA_BLOCK_SIZE
+                        ):
+                            raise ValueError(f"Invalid INT8 QuantFlashMLA cache spec for {layer_name}.")
+                        kv_caches[layer_name] = create_cache_component_views(
+                            single_raw_mla_cache,
+                            ((*component_shape, nope_dim), (*component_shape, rope_dim)),
+                            (torch.int8, torch.bfloat16),
+                            slot_bytes,
+                        )
+                        continue
+
+                    if mode == QuantFlashMLAConfig.HIF8_QUANT_MODE and kv_cache_spec.dtype != torch.uint8:
+                        raise ValueError(f"HiF8 QuantFlashMLA requires uint8 storage for {layer_name}.")
+                    # A5 uses one fused [nope | rope] tensor for all three dtypes.
                     fused_cache = make_page_strided_cache_view(
                         single_raw_mla_cache,
                         (*component_shape, fused_dim),

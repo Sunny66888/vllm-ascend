@@ -272,6 +272,39 @@ def maybe_auto_detect_quantization(vllm_config) -> None:
     vllm_config.quant_config = _VllmConfig._get_quantization_config(model_config, vllm_config.load_config)
 
 
+# Dense K3 DSpark uses dynamic Q and calibrated KV. Sparse QK_HIF8_PER_TENSOR
+# has a static Q scale and cannot be used by QuantFlashMLA.
+DENSE_MLA_HIF8_RECIPE = "Q_HIF8_DYNAMIC_KV_HIF8"
+DENSE_MLA_INT8_RECIPE = "Q_INT8_DYNAMIC_KV_INT8"
+
+
+def dspark_quant_cache_dtype(speculative_config, layer_name: str, quant_config) -> str | None:
+    """Resolve an explicitly requested dense C8 draft independently of the target.
+
+    The caller supplies the draft's mapped ModelSlim description. Layers without
+    a recipe are floating rollback layers. Never reinterpret an FP8 checkpoint
+    as INT8 or HiFloat8 just because the target also uses an 8-bit cache.
+    """
+    requested = getattr(speculative_config, "kv_cache_dtype", None)
+    description = getattr(quant_config, "quant_description", {})
+    prefix = layer_name.removesuffix(".attn")
+    recipe = description.get(f"{prefix}.quant_type")
+    known = {DENSE_MLA_INT8_RECIPE: "int8", DENSE_MLA_HIF8_RECIPE: "hif8"}
+    if requested not in ("int8", "hif8") and recipe not in known:
+        return None
+    if not getattr(quant_config, "enable_fa_quant", False) or description.get("fa_quant_type") != "FAKQuant":
+        raise ValueError(f"DSpark {requested} requires a dense FAKQuant draft checkpoint")
+    scale_key = f"{prefix}.fa_k.scale"
+    if scale_key not in description and recipe in (None, "FLOAT"):
+        return None
+    if recipe not in known or known[recipe] != requested or scale_key not in description:
+        raise ValueError(
+            f"DSpark layer {prefix} has recipe {recipe!r}. Expected a matching dynamic-Q/static-KV "
+            f"recipe and {scale_key} for draft kv_cache_dtype={requested!r}."
+        )
+    return requested
+
+
 def enable_fa_quant(vllm_config, layer_name=None, *, draft_quant_config: "QuantizationConfig | None" = None) -> bool:
     model_config = getattr(vllm_config, "model_config", None)
     quant_config = getattr(vllm_config, "quant_config", None)

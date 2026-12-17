@@ -770,16 +770,99 @@ def test_v2_single_raw_mla_path_excludes_unsupported_modes(monkeypatch):
 
 def test_v2_flashmla_draft_cache_uses_selected_reader_with_sparse_target(monkeypatch):
     layer_name = "draft.model.layers.0.self_attn.attn"
-    target_config = SimpleNamespace(kv_transfer_config=None, sparse=True)
-    layer = MLAAttention.__new__(MLAAttention)
-    torch.nn.Module.__init__(layer)
-    layer.impl = SimpleNamespace(use_flashmla=True)
+    target_name = "model.layers.0.self_attn.attn"
+    target_config = SimpleNamespace(additional_config={}, kv_transfer_config=None, sparse=True)
+    layer = _make_mla_layer()
+    layer.kv_lora_rank = 512
+    layer.impl.use_flashmla = True
+    target = _make_mla_layer()
+    target.kv_lora_rank = 512
+    target.impl.use_flashmla = False
+    layers = {target_name: target, layer_name: layer}
     spec = AscendMLAAttentionSpec(block_size=128, num_kv_heads=1, head_size=576, dtype=torch.bfloat16)
-    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: {layer_name: layer})
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: target_config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args: layers)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: config.sparse)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
     assert attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
+
+    # A shared descriptor must not force the draft into the target's K/V split.
+    config = KVCacheConfig(
+        num_blocks=1,
+        kv_cache_tensors=[_make_kv_cache_tensor(2 * spec.page_size_bytes, list(layers), spec.page_size_bytes)],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=list(layers), kv_cache_spec=spec)],
+    )
+    raw = attn_utils._allocate_kv_cache(config, shared_layers={}, device=torch.device("cpu"))
+    assert [part.numel() for part in raw[target_name]] == [128 * 512 * 2, 128 * 64 * 2]
+    assert [part.numel() for part in raw[layer_name]] == [spec.page_size_bytes]
+
     layer.impl.use_flashmla = False
     assert not attn_utils._uses_single_raw_mla_cache(target_config, layer_name, spec)
+
+
+@pytest.mark.parametrize("mode,dtype,head_size", [(0, torch.uint8, 576), (2, torch.int8, 640)])
+@pytest.mark.parametrize("paired", [False, True])
+def test_v2_quant_flashmla_draft_cache_views(monkeypatch, mode, dtype, head_size, paired):
+    name = "draft.model.layers.0.self_attn.attn"
+    layer = _make_mla_layer(fa_quant=True)
+    layer.kv_lora_rank = 512
+    layer.impl.use_flashmla = True
+    layer.impl.use_quant_flashmla = True
+    layer.impl.quant_flashmla_mode = mode
+    layer.impl.dtype = dtype
+    config = SimpleNamespace(
+        additional_config={},
+        kv_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="kimi_k31" if paired else "kimi_k3")),
+        compilation_config=SimpleNamespace(static_forward_context={name: layer}),
+        cache_config=SimpleNamespace(cache_dtype="fp8"),
+        quant_config=None,
+    )
+    monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: config)
+    monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *_args, **_kwargs: {name: layer})
+    monkeypatch.setattr(attn_utils, "enable_sfa", lambda _config: True)
+    monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda _config: False)
+
+    # Each manager page holds three kernel slots. K3.1 uses a slice of
+    # the paired backing, other models use a standalone allocation.
+    slot_bytes = 128 * head_size + 256
+    offset = 512 if paired else 0
+    spec = AscendMLAAttentionSpec(
+        block_size=384, num_kv_heads=1, head_size=head_size, dtype=dtype, page_size_padded=3 * slot_bytes, is_draft=True
+    )
+    descriptor = _make_kv_cache_tensor(offset + 2 * spec.page_size_bytes, [name], spec.page_size_bytes)
+    cache_config = KVCacheConfig(
+        num_blocks=2,
+        kv_cache_tensors=[replace(descriptor, offset=offset, layer_stride=2 * spec.page_size_bytes)],
+        kv_cache_groups=[KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec)],
+    )
+    raw = attn_utils._allocate_kv_cache(cache_config, shared_layers={}, device=torch.device("cpu"))
+    backing = raw[name] if paired else raw[name][0]
+    assert backing.storage_offset() == offset
+    assert backing.numel() == 6 * slot_bytes
+    backing.fill_(42)
+    group = AttentionGroup(backend=AscendMLABackend, layer_names=[name], kv_cache_spec=spec, kv_cache_group_id=0)
+    cache = attn_utils._reshape_kv_cache_v2([group], raw, "fp8", [128], {}, cache_config)[name]
+
+    # Exercise the actual PA_NZ views, including a page beyond the first
+    # manager block. Nothing outside its payload should change.
+    slot = backing.view(6, slot_bytes)[4]
+    if mode == 2:
+        nope, rope = cache
+        assert nope.shape == (6, 128, 1, 512) and nope.dtype == torch.int8
+        assert rope.shape == (6, 128, 1, 64) and rope.dtype == torch.bfloat16
+        assert nope.stride(0) == 2 * rope.stride(0) == slot_bytes
+        nope.view(6, 1, 16, 128, 32)[4].fill_(-1)
+        rope.view(6, 1, 4, 128, 16)[4].fill_(0.5)
+        assert torch.all(slot[: 128 * 512] == -1)
+        assert torch.all(slot[128 * 512 : 128 * head_size].view(torch.bfloat16) == 0.5)
+    else:
+        assert cache.shape == (6, 128, 1, 576) and cache.dtype == torch.uint8
+        assert cache.stride(0) == slot_bytes
+        cache[4].fill_(255)
+        assert torch.all(slot[: 128 * head_size] == -1)
+    assert torch.all(backing[: 4 * slot_bytes] == 42)
+    assert torch.all(backing[4 * slot_bytes + 128 * head_size :] == 42)
 
 
 def test_v2_zeroer_constructs_component_zeroers(monkeypatch):
@@ -1508,18 +1591,21 @@ def test_hybrid_sfa_cache_specs_follow_hisparse_geometry(
 
 
 @pytest.mark.parametrize(
-    "is_draft,method,model_type,quantized,expected_dtype",
+    "is_draft,method,model_type,quant_mode,expected_dtype",
     [
-        (True, "dspark", "k3_dspark", False, torch.bfloat16),
-        (True, "dspark", "k3_dspark", True, torch.float8_e4m3fn),
-        (False, "dspark", "k3_dspark", False, torch.float8_e4m3fn),
-        (True, "eagle3", "k3_dspark", False, torch.float8_e4m3fn),
-        (True, "dspark", "other_draft", False, torch.float8_e4m3fn),
+        (True, "dspark", "k3_dspark", None, torch.bfloat16),
+        (True, "dspark", "k3_dspark", 0, torch.uint8),
+        (True, "dspark", "k3_dspark", 1, torch.float8_e4m3fn),
+        (True, "dspark", "k3_dspark", 2, torch.int8),
+        (False, "dspark", "k3_dspark", None, torch.float8_e4m3fn),
+        (True, "eagle3", "k3_dspark", None, torch.float8_e4m3fn),
+        (True, "dspark", "other_draft", None, torch.float8_e4m3fn),
     ],
 )
 def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
-    monkeypatch, is_draft, method, model_type, quantized, expected_dtype
+    monkeypatch, is_draft, method, model_type, quant_mode, expected_dtype
 ):
+    quantized = quant_mode is not None
     source_spec = MLAAttentionSpec(
         block_size=1536,
         num_kv_heads=1,
@@ -1534,7 +1620,9 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         fa_quant_layer=quantized,
         enable_sparse_sfa_c8=False,
         enable_sparse_sfa_turboquant=False,
-        dtype=torch.float8_e4m3fn if quantized else torch.bfloat16,
+        dtype=expected_dtype if quantized else torch.bfloat16,
+        use_quant_flashmla=quantized,
+        quant_flashmla_mode=quant_mode,
         head_size=512,
         store_kv_cache_on_host=False,
     )
@@ -1584,7 +1672,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
     assert isinstance(spec, AscendMLAAttentionSpec)
     assert spec.is_draft is is_draft
     assert spec.num_heads == 1
-    assert spec.head_size == 576
+    assert spec.head_size == (640 if quant_mode == 2 else 576)
     assert spec.dtype == expected_dtype
     if quantized or expected_dtype == torch.bfloat16:
         assert spec.cache_dtype_str is None
@@ -1594,7 +1682,7 @@ def test_k31_dspark_mla_cache_spec_uses_layer_dtype(
         assert spec.kv_quant_mode == KVQuantMode.FP8_PER_TENSOR
     assert not spec.cache_sparse_sfa_c8
     assert not spec.store_on_host
-    assert spec.page_size_bytes == 1536 * 576 * torch.empty((), dtype=spec.dtype).element_size()
+    assert spec.page_size_bytes == 1536 * spec.head_size * torch.empty((), dtype=spec.dtype).element_size()
     assert spec.non_causal_multi_token_decode
 
 

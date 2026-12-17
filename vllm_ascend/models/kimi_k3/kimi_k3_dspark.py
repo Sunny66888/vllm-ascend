@@ -40,6 +40,7 @@ from vllm.models.kimi_k3.nvidia.dspark_mla import (
     K3DSparkModel as UpstreamK3DSparkModel,
 )
 
+from vllm_ascend.attention.flashmla import QuantFlashMLAConfig
 from vllm_ascend.models.kimi_k3.kimi_k3 import (
     AscendKimiMLAAttention,
     store_mla_draft_context_kv,
@@ -323,10 +324,31 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
                 },
             )
         checkpoint_lm_head = None
+        # Checkpoint keys use local draft indices even when the runtime
+        # attention names are offset by the number of target layers.
+        quant_layers = set()
+        for idx, layer in enumerate(getattr(getattr(self, "model", None), "layers", ())):
+            impl = getattr(getattr(layer, "self_attn", None), "impl", None)
+            if getattr(impl, "quant_flashmla_mode", None) in (
+                QuantFlashMLAConfig.HIF8_QUANT_MODE,
+                QuantFlashMLAConfig.INT8_QUANT_MODE,
+            ):
+                quant_layers.add(f"layers.{idx}.self_attn")
 
         def weights_without_lm_head():
             nonlocal checkpoint_lm_head
             for name, weight in weights:
+                # Validate checkpoint values before sharding or casting offsets to INT8.
+                if quant_layers and name.endswith((".fa_k.scale", ".fa_k.offset")):
+                    prefix, _, field = name.rsplit(".", 2)
+                    if prefix.removeprefix("model.").removesuffix(".mla_attn.mla_attn") in quant_layers:
+                        if weight.numel() != 1:
+                            raise ValueError(f"DSpark {name} must contain a single value.")
+                        value = float(weight)
+                        if field == "scale" and not 0 < value < float("inf"):
+                            raise ValueError(f"DSpark {name} must be finite and positive.")
+                        if field == "offset" and value != 0:
+                            raise ValueError(f"DSpark {name} must be zero for symmetric KV quantization.")
                 # Intercept before the inherited mapper discards lm_head.
                 if name == "lm_head.weight" or name.endswith(".lm_head.weight"):
                     if checkpoint_lm_head is not None:
@@ -336,6 +358,9 @@ class AscendK3DSparkForCausalLM(UpstreamK3DSparkForCausalLM):
                     yield name, weight
 
         loaded_weights = loader.load_weights(weights_without_lm_head(), mapper=mapper)
+        for prefix in quant_layers:
+            if f"model.{prefix}.mla_attn.mla_attn.fa_k.scale" not in loaded_weights:
+                raise ValueError(f"DSpark did not load the required {prefix}.fa_k.scale.")
         if checkpoint_lm_head is None:
             logger.debug("No K3 DSpark checkpoint LM head; using target sharing/alignment.")
             return loaded_weights

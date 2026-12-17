@@ -15,6 +15,7 @@ MLA = "vllm_ascend/attention/mla_v1.py"
 
 
 def load(path, name, scope, owner=None):
+    scope.setdefault("QuantFlashMLAConfig", SimpleNamespace(INT8_QUANT_MODE=2, FP8_QUANT_MODE=1, HIF8_QUANT_MODE=0))
     nodes = ast.parse((ROOT / path).read_text(encoding="utf-8")).body
     for node in nodes:
         if isinstance(node, ast.Assign):

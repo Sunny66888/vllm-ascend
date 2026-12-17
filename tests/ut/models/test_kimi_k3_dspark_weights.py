@@ -44,6 +44,60 @@ def draft(draft_model, monkeypatch):
     return draft_model, forwarded
 
 
+@pytest.fixture
+def quant_draft(draft_model):
+    model = draft_model.model
+    model.quant_config = kimi_k3_dspark.AscendModelSlimConfig({"fa_quant_type": "FAKQuant"})
+    model.layers = nn.ModuleList()
+    for idx, mode in enumerate((None, 2, 1, 0)):
+        layer = nn.Module()
+        layer.self_attn = nn.Module()
+        layer.self_attn.impl = SimpleNamespace(
+            quant_flashmla_mode=mode, layer_name=f"model.layers.{93 + idx}.self_attn"
+        )
+        layer.self_attn.mla_attn = nn.Module()
+        layer.self_attn.mla_attn.mla_attn = nn.Module()
+        fa_k = nn.Module()
+        fa_k.scale = nn.Parameter(torch.zeros(1), requires_grad=False)
+        fa_k.offset = nn.Parameter(torch.zeros(1, dtype=torch.int8), requires_grad=False)
+        layer.self_attn.mla_attn.mla_attn.fa_k = fa_k
+        model.layers.append(layer)
+    return draft_model
+
+
+def test_quant_flashmla_checks_mapped_draft_scales(quant_draft):
+    weights = [
+        ("layers.1.self_attn.fa_k.scale", torch.tensor([0.25])),
+        ("layers.1.self_attn.fa_k.offset", torch.tensor([0], dtype=torch.int8)),
+        ("layers.3.self_attn.mla_attn.mla_attn.fa_k.scale", torch.tensor([0.5])),
+    ]
+    loaded = quant_draft.load_weights(iter(weights))
+    for idx, value in ((1, 0.25), (3, 0.5)):
+        key = f"model.layers.{idx}.self_attn.mla_attn.mla_attn.fa_k.scale"
+        assert key in loaded
+        torch.testing.assert_close(quant_draft.get_parameter(key), torch.tensor([value]))
+
+    # A previous load must not hide an absent scale on reload.
+    with pytest.raises(ValueError, match=r"required layers\.3\.self_attn\.fa_k\.scale"):
+        quant_draft.load_weights(iter(weights[:2]))
+
+
+@pytest.mark.parametrize(
+    "field,values,error",
+    [
+        ("scale", [0.1, 0.2], "single value"),
+        ("scale", [float("nan")], "finite and positive"),
+        ("scale", [float("inf")], "finite and positive"),
+        ("scale", [0.0], "finite and positive"),
+        ("scale", [-0.5], "finite and positive"),
+        ("offset", [0.5], "must be zero"),
+    ],
+)
+def test_quant_flashmla_rejects_invalid_checkpoint_values(quant_draft, field, values, error):
+    with pytest.raises(ValueError, match=error):
+        quant_draft.load_weights(iter([(f"layers.1.self_attn.fa_k.{field}", torch.tensor(values))]))
+
+
 @pytest.mark.parametrize("name", ["lm_head.weight", "model.lm_head.weight", "language_model.lm_head.weight"])
 @pytest.mark.parametrize("sharded", [False, True])
 def test_checkpoint_head_is_loaded_before_mapping(draft, monkeypatch, name, sharded):

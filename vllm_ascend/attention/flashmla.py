@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""External floating-point and FP8 FlashMLA adapters and metadata builder.
+"""External floating-point and quantized FlashMLA adapters and metadata builder.
 
 Load the selected adapter after selecting the worker device. Importing this
 module does not load cann_ops_transformer. Each adapter wraps its operator contract.
@@ -143,14 +143,12 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     return first_prefill, request_count - first_prefill, decode_tokens, common.num_actual_tokens - decode_tokens
 
 
-def _check_mask_and_kv_layout(mask_mode: int, layout_kv: str, sliding_window: int | None = None) -> None:
+def _check_mask_mode(mask_mode: int, sliding_window: int | None = None) -> None:
     if sliding_window is not None:
         if mask_mode != FLASHMLA_BAND_MASK_MODE or not 1 <= sliding_window <= 2**31:
             raise ValueError("FlashMLA sliding_window requires BAND mask_mode=4 and an int32 left bound")
     elif mask_mode not in (FLASHMLA_NON_CAUSAL_MASK_MODE, FLASHMLA_CAUSAL_MASK_MODE):
         raise ValueError("FlashMLA mask_mode must be 0 or 3")
-    if layout_kv != FLASHMLA_KV_LAYOUT:
-        raise ValueError(f"FlashMLA layout_kv must be {FLASHMLA_KV_LAYOUT}")
 
 
 @dataclass(frozen=True)
@@ -165,7 +163,9 @@ class FlashMLAConfig:
     def __post_init__(self) -> None:
         if self.num_heads not in MLA_FLASH_SUPPORTED_Q_HEADS:
             raise ValueError(f"FlashMLA requires local Q heads in {MLA_FLASH_SUPPORTED_Q_HEADS}, got {self.num_heads}")
-        _check_mask_and_kv_layout(self.mask_mode, self.layout_kv, self.sliding_window)
+        _check_mask_mode(self.mask_mode, self.sliding_window)
+        if self.layout_kv != FLASHMLA_KV_LAYOUT:
+            raise ValueError(f"FlashMLA layout_kv must be {FLASHMLA_KV_LAYOUT}")
 
     def window_kwargs(self) -> dict[str, int]:
         # Omitting the attributes preserves the ABI of pre-BAND CANN wheels.
@@ -177,7 +177,10 @@ class FlashMLAConfig:
 @dataclass(frozen=True)
 class QuantFlashMLAConfig:
     # Immutable CANN ABI constraints, not module-level runtime state.
+    HIF8_QUANT_MODE: ClassVar[int] = 0
     FP8_QUANT_MODE: ClassVar[int] = 1
+    INT8_QUANT_MODE: ClassVar[int] = 2
+    INT8_SUPPORTED_Q_HEADS: ClassVar[frozenset[int]] = frozenset((1, 2, 4, 8, 16, 32, 64, 128))
     NON_CAUSAL_MASK_MODE: ClassVar[int] = FLASHMLA_NON_CAUSAL_MASK_MODE
     CAUSAL_MASK_MODE: ClassVar[int] = FLASHMLA_CAUSAL_MASK_MODE
     NUM_KV_HEADS: ClassVar[int] = FLASHMLA_NUM_KV_HEADS
@@ -187,16 +190,39 @@ class QuantFlashMLAConfig:
     num_heads: int
     softmax_scale: float
     mask_mode: int = CAUSAL_MASK_MODE
-    layout_kv: str = FLASHMLA_KV_LAYOUT
+    layout_kv: str | None = None
     return_softmax_lse: bool = False
     quant_mode: int = FP8_QUANT_MODE
 
+    @property
+    def is_int8(self) -> bool:
+        return self.quant_mode == self.INT8_QUANT_MODE
+
+    @property
+    def q_dtype(self) -> torch.dtype:
+        if self.is_int8:
+            return torch.int8
+        # HiFloat8 uses uint8 storage for the encoded bits in the CANN extension.
+        return torch.uint8 if self.quant_mode == self.HIF8_QUANT_MODE else torch.float8_e4m3fn
+
+    @property
+    def max_query_len(self) -> int:
+        return 32 if self.is_int8 else 16
+
     def __post_init__(self) -> None:
-        if self.num_heads not in self.SUPPORTED_Q_HEADS:
-            raise ValueError(f"QuantFlashMLA requires local Q heads in {self.SUPPORTED_Q_HEADS}, got {self.num_heads}")
-        if self.quant_mode != self.FP8_QUANT_MODE:
-            raise ValueError("The vLLM Ascend QuantFlashMLA adapter currently supports FP8 E4M3 quant_mode=1 only")
-        _check_mask_and_kv_layout(self.mask_mode, self.layout_kv)
+        if self.quant_mode not in (self.HIF8_QUANT_MODE, self.FP8_QUANT_MODE, self.INT8_QUANT_MODE):
+            raise ValueError(f"Unsupported QuantFlashMLA quant_mode={self.quant_mode}")
+        heads = self.INT8_SUPPORTED_Q_HEADS if self.is_int8 else self.SUPPORTED_Q_HEADS
+        if self.num_heads not in heads:
+            raise ValueError(f"QuantFlashMLA requires local Q heads in {heads}, got {self.num_heads}")
+        if self.is_int8 and self.return_softmax_lse:
+            raise ValueError("INT8 QuantFlashMLA does not return softmax LSE")
+        _check_mask_mode(self.mask_mode)
+        expected_layout = "PA_NZ" if self.is_int8 else FLASHMLA_KV_LAYOUT
+        if self.layout_kv is None:
+            object.__setattr__(self, "layout_kv", expected_layout)
+        elif self.layout_kv != expected_layout:
+            raise ValueError(f"QuantFlashMLA mode {self.quant_mode} requires layout_kv={expected_layout}")
 
 
 def _check_tensor(name: str, tensor: torch.Tensor, shape: tuple[int, ...], dtype: torch.dtype) -> None:
@@ -235,9 +261,16 @@ def _check_attention_inputs(
     attn_mask: torch.Tensor | None,
 ) -> None:
     batch_size = _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
-    if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, FLASHMLA_QK_DIM):
-        raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {FLASHMLA_QK_DIM}")
-    cache_tail = (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    split_rope = isinstance(config, QuantFlashMLAConfig) and config.is_int8
+    qk_dim = FLASHMLA_V_DIM if split_rope else FLASHMLA_QK_DIM
+    if q.ndim != 3 or q.shape[0] == 0 or q.shape[1:] != (config.num_heads, qk_dim):
+        raise ValueError(f"FlashMLA q must be nonempty TND with configured heads and head dimension {qk_dim}")
+    # PA_NZ encodes one 32-byte channel group per row (32 INT8 or 16 BF16 lanes).
+    cache_tail: tuple[int, ...] = (
+        (FLASHMLA_NUM_KV_HEADS, FLASHMLA_V_DIM // 32, FLASHMLA_BLOCK_SIZE, 32)
+        if split_rope
+        else (FLASHMLA_BLOCK_SIZE, FLASHMLA_NUM_KV_HEADS, FLASHMLA_QK_DIM)
+    )
     if k_cache.ndim != len(cache_tail) + 1 or k_cache.shape[1:] != cache_tail or k_cache.shape[0] == 0:
         raise ValueError(f"FlashMLA {config.layout_kv} cache must have shape (pages, {cache_tail})")
     if k_cache.dtype != q.dtype:
@@ -366,7 +399,7 @@ class FlashMLAImpl:
 
 @dataclass(frozen=True)
 class QuantFlashMLAImpl:
-    """Wrap the FP8 MLA attention and device-side metadata operators."""
+    """Wrap the quantized MLA attention and device-side metadata operators."""
 
     config: QuantFlashMLAConfig
     attention_op: Callable
@@ -395,6 +428,8 @@ class QuantFlashMLAImpl:
     ) -> torch.Tensor:
         """Build the AICPU/device tiling schedule for the current batch."""
         _check_lengths(cache_seqlens, cu_seqlens_q, seqused_q)
+        if not -1 <= max_seqlen_q <= self.config.max_query_len:
+            raise ValueError(f"QuantFlashMLA query capacity exceeds {self.config.max_query_len} per request")
         return self.metadata_op(
             cache_seqlens,
             self.config.num_heads,
@@ -402,9 +437,10 @@ class QuantFlashMLAImpl:
             self.config.quant_mode,
             cu_seqlens_q=cu_seqlens_q,
             seqused_q=seqused_q,
-            max_seqlen_q=max_seqlen_q,
+            # INT8 TND takes the actual query spans from the cumulative offsets.
+            max_seqlen_q=-1 if self.config.is_int8 else max_seqlen_q,
             max_seqlen_kv=max_seqlen_kv,
-            head_dim_qk=FLASHMLA_QK_DIM,
+            head_dim_qk=FLASHMLA_V_DIM if self.config.is_int8 else FLASHMLA_QK_DIM,
             head_dim_v=FLASHMLA_V_DIM,
             mask_mode=self.config.mask_mode,
             layout_q="TND",
@@ -423,13 +459,29 @@ class QuantFlashMLAImpl:
         metadata: torch.Tensor,
         seqused_q: torch.Tensor | None = None,
         attn_mask: torch.Tensor | None = None,
+        q_rope: torch.Tensor | None = None,
+        k_rope: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run full-quant MLA over one shared 576-wide paged KV cache."""
+        """Run TND queries, returning INT8 results in TND and FP8/HiF8 results in NTD."""
         _check_attention_inputs(
             self.config, q, k_cache, block_table, cache_seqlens, cu_seqlens_q, metadata, seqused_q, attn_mask
         )
-        if q.dtype != torch.float8_e4m3fn:
-            raise ValueError("QuantFlashMLA FP8 mode requires q dtype float8_e4m3fn")
+        if q.dtype != self.config.q_dtype:
+            raise ValueError(f"QuantFlashMLA mode {self.config.quant_mode} requires q dtype {self.config.q_dtype}")
+        # Omit the new keywords on older FP8-only wheels.
+        rope_kwargs = {}
+        if self.config.is_int8:
+            if q_rope is None or k_rope is None:
+                raise ValueError("INT8 QuantFlashMLA requires both q_rope and k_rope")
+            rope_dim = FLASHMLA_QK_DIM - FLASHMLA_V_DIM
+            _check_tensor("q_rope", q_rope, (q.shape[0], self.config.num_heads, rope_dim), torch.bfloat16)
+            rope_shape = (k_cache.shape[0], FLASHMLA_NUM_KV_HEADS, rope_dim // 16, FLASHMLA_BLOCK_SIZE, 16)
+            _check_tensor("k_rope", k_rope, rope_shape, torch.bfloat16)
+            if q_rope.device != q.device or k_rope.device != q.device:
+                raise ValueError("QuantFlashMLA RoPE inputs must be on the same device as q")
+            rope_kwargs = {"q_rope": q_rope, "k_rope": k_rope}
+        elif q_rope is not None or k_rope is not None:
+            raise ValueError("Only INT8 QuantFlashMLA supports separate RoPE inputs")
         if metadata.ndim != 2 or metadata.shape[0] != self.config.METADATA_PLANES:
             raise ValueError("QuantFlashMLA metadata must have shape (2, schedule_size)")
         _check_tensor("q_descale", q_descale, (q.shape[0], self.config.num_heads), torch.float32)
@@ -455,10 +507,12 @@ class QuantFlashMLAImpl:
             max_seqlen_kv=-1,
             layout_q="TND",
             layout_kv=self.config.layout_kv,
-            layout_out="NTD",
+            layout_out="TND" if self.config.is_int8 else "NTD",
             return_softmax_lse=self.config.return_softmax_lse,
+            **rope_kwargs,
         )
-        _check_tensor("output", output, (self.config.num_heads, q.shape[0], FLASHMLA_V_DIM), torch.bfloat16)
+        out_dims = (q.shape[0], self.config.num_heads) if self.config.is_int8 else (self.config.num_heads, q.shape[0])
+        _check_tensor("output", output, (*out_dims, FLASHMLA_V_DIM), torch.bfloat16)
         if self.config.return_softmax_lse:
             _check_tensor("softmax_lse", lse, (self.config.num_heads, q.shape[0]), torch.float32)
         return output, lse
@@ -548,6 +602,8 @@ class FlashMLAMetadataBuilder:
                     sliding_window=window,
                 )
             )
+        if isinstance(adapter, QuantFlashMLAImpl) and adapter.config.is_int8 and self.dcp_size > 1:
+            raise ValueError("INT8 QuantFlashMLA requires DCP=1 because the operator does not return LSE")
         self._query_position_limit: tuple[torch.Tensor, int] | None = None
         self.current_adapter = adapter
         self.adapters = {True: adapter}
@@ -562,9 +618,10 @@ class FlashMLAMetadataBuilder:
             # when DSpark exposes a PCP=1 config for its global query batch.
             pcp_size = impl.pcp_group.world_size if self.dcp_size > 1 else 1
             query_gather_size = max(1, self.dcp_size // pcp_size)
+            # The adapter's physical head count includes any A3 INT8 padding.
             history_adapter = replace(
                 adapter,
-                config=replace(adapter.config, num_heads=impl.num_heads * query_gather_size, mask_mode=0),
+                config=replace(adapter.config, num_heads=adapter.config.num_heads * query_gather_size, mask_mode=0),
             )
             self.adapters[False] = history_adapter
             if self.dcp_size > 1:
@@ -582,6 +639,12 @@ class FlashMLAMetadataBuilder:
             not isinstance(max_query_len, int) or isinstance(max_query_len, bool) or max_query_len < 1
         ):
             raise ValueError("QuantFlashMLA requires a positive per-request decode query capacity")
+        if (
+            isinstance(adapter, QuantFlashMLAImpl)
+            and max_query_len is not None
+            and max_query_len > adapter.config.max_query_len
+        ):
+            raise ValueError(f"QuantFlashMLA query capacity exceeds {adapter.config.max_query_len} per request")
         self.buffers: dict[tuple, FlashMLADecode] = {}
         self.attn_mask = attn_mask
 
@@ -639,11 +702,12 @@ class FlashMLAMetadataBuilder:
         rope_shape = (tokens, 1, 1, FLASHMLA_QK_DIM - FLASHMLA_V_DIM)
         split_current = self.dcp_size > 1 and causal and self.use_spec_decode
         a3 = isinstance(adapter, A3MLAAdapter)
+        split_query = a3 or (isinstance(adapter, QuantFlashMLAImpl) and adapter.config.is_int8)
         use_boundaries = not (a3 and split_current)
         flash = FlashMLADecode(
             adapter=adapter,
             query=torch.empty((tokens, adapter.config.num_heads, FLASHMLA_QK_DIM), dtype=self.dtype, device=self.device)
-            if not a3
+            if not split_query
             else None,
             schedule=schedule,
             cu=cu,
@@ -663,7 +727,7 @@ class FlashMLAMetadataBuilder:
             # As in split DCP attention, each rank retains every current row.
             # Only persistent history writes use the runner's rank-owned slots.
             block_columns = (tokens + FLASHMLA_BLOCK_SIZE - 1) // FLASHMLA_BLOCK_SIZE
-            if flash.query is None:
+            if a3:
                 flash.current = FlashMLACurrent.allocate_split(
                     self.current_adapter, tokens, rows, block_columns, self.device
                 )

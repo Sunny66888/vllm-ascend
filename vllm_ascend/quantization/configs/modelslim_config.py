@@ -51,7 +51,7 @@ from vllm_ascend.utils import (
 )
 
 from ..methods import get_scheme_class
-from ..utils import is_fused_moe_layer
+from ..utils import DENSE_MLA_HIF8_RECIPE, is_fused_moe_layer
 
 _MOE_WEIGHT_LOADER_NAME_MAP = {
     "w13_scale_bias": "w13_scale",
@@ -1363,7 +1363,13 @@ class AscendModelSlimConfig(QuantizationConfig):
         # is_hif8_c8_kv_quant tolerates the None config, and the validation
         # below only runs once the dtype has actually selected hif8.
         vllm_config = get_current_vllm_config_or_none()
-        self.enable_hif8_c8_quant = is_hif8_c8_kv_quant(vllm_config)
+        # The draft override can be active while mapping a dense DSpark
+        # checkpoint. Keep FAKQuant in charge of its dynamic-Q scales.
+        dense_hif8 = fa_quant_type == "FAKQuant" and any(
+            key.endswith(".self_attn.quant_type") and value == DENSE_MLA_HIF8_RECIPE
+            for key, value in self.quant_description.items()
+        )
+        self.enable_hif8_c8_quant = is_hif8_c8_kv_quant(vllm_config) and not dense_hif8
         self.hif8_quant_layers = []
 
         if self.enable_fa_quant or self.enable_indexer_quant or self.enable_c8_quant or self.enable_hif8_c8_quant:
