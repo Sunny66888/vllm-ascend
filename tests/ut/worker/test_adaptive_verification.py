@@ -10,6 +10,7 @@ import torch
 from vllm.config import CUDAGraphMode
 from vllm.v1.attention.backend import AttentionCGSupport
 from vllm.v1.worker.gpu import attn_utils
+from vllm.v1.worker.gpu.async_utils import StepTimingSample
 from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.spec_decode import acceptance_estimator as estimator_module
@@ -21,6 +22,7 @@ import vllm_ascend.worker.v2.spec_decode.dspark.speculator as dspark_module
 from vllm_ascend.ascend_forward_context import get_mrv2_in_profile_run
 from vllm_ascend.attention.context_parallel.dsa_cp import AscendDSAPCPMetadataBuilder
 from vllm_ascend.attention.dsa_v1 import AscendDSABackend, AscendDSAMetadataBuilder
+from vllm_ascend.attention.dsa_v41 import DeepseekV41StateBackend
 from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAIndexerMetadataBuilder
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_adaptive_verification as adaptive_patch
@@ -79,6 +81,7 @@ def test_adaptive_verification_backend_capabilities(
 )
 def test_adaptive_tail_dummy_run_balances_moe_routing(adaptive_verification, context_len, expected):
     runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.kv_block_zeroer = None
     runner.input_buffers = SimpleNamespace(dummy_num_tokens=None)  # type: ignore[assignment]
     runner.compilation_config = SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE)
     runner.debugger = None
@@ -117,6 +120,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
         seq_lens_cpu_upper_bound=torch.ones(batch_reqs, dtype=torch.int32),
     )
     spec = AscendDSparkSpeculator.__new__(AscendDSparkSpeculator)
+    spec.model_state = SimpleNamespace(force_draft=False, prepare_draft_inputs=lambda shared, groups: False)
     spec.context_kv_only = False
     spec.attn_groups = [[SimpleNamespace(kernel_block_stride=0, kernel_block_size=32)]]
     spec.pcp_manager = None
@@ -145,9 +149,7 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
     prepare_inputs_signature = signature(dflash_module.prepare_dflash_inputs_triton)
     prepare_inputs = Mock()
     monkeypatch.setattr(dflash_module, "prepare_dflash_inputs_triton", prepare_inputs)
-    prepare_entry = (
-        prepare_inputs if vllm_version_is("0.34.0") else dflash_module._prepare_dflash_inputs_with_block_stride
-    )
+    prepare_entry = dflash_module._prepare_dflash_inputs_with_block_stride
     monkeypatch.setattr(upstream_dflash, "prepare_dflash_inputs", prepare_entry)
 
     class InputsPrepared(Exception):
@@ -191,14 +193,16 @@ def test_adaptive_draft_uses_its_own_request_count(monkeypatch, local_reqs, dp_r
 @pytest.fixture
 def cpu_manager_resources(monkeypatch):
     # Replace only device resources so the real manager and budget logic still run.
-    if vllm_version_is("0.34.0"):
-        monkeypatch.setattr(torch.cuda, "Stream", Mock())
-        monkeypatch.setattr(torch.cuda, "Event", Mock())
-        monkeypatch.setattr(torch.cuda, "current_stream", Mock())
-    else:
-        monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
-        monkeypatch.setattr(torch, "Event", Mock())
-        monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
+    empty = torch.empty
+
+    def unpinned_empty(*args, **kwargs):
+        kwargs.pop("pin_memory", None)
+        return empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", unpinned_empty)
+    monkeypatch.setattr(adaptive, "new_d2h_stream", Mock())
+    monkeypatch.setattr(torch, "Event", Mock())
+    monkeypatch.setattr(torch.accelerator, "current_stream", Mock())
     monkeypatch.setattr(adaptive, "stream", lambda *args: nullcontext())
     monkeypatch.setattr(adaptive, "CpuGpuBuffer", partial(adaptive.CpuGpuBuffer, pin_memory=False))
 
@@ -211,6 +215,48 @@ def _attn_group(backend, builder):
         kv_cache_spec=Mock(),
         layer_names=[backend.__name__],
     )
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_c2_calibration_scopes_scratch_pages_without_replacing_step_timing(monkeypatch, fail):
+    runner = NPUModelRunner.__new__(NPUModelRunner)
+    runner.model_state = SimpleNamespace(c2_calibration=None)
+    runner.attn_groups = [[_attn_group(DeepseekV41StateBackend, Mock())]]
+    runner.kv_cache_config = SimpleNamespace(num_blocks=3)
+    valid = StepTimingSample(1.0, 0.5, 4, 2, True)
+    oversized = StepTimingSample(0.1, 0.1, 6, 3, False)
+    timings = [valid, oversized]
+    collector = Mock()
+    collector.collect.return_value = nullcontext(timings)
+    runner.step_timing = collector
+    runner.cudagraph_manager = Mock()
+    runner.adaptive_verification = manager = Mock()
+    manager.batches_to_profile.return_value = [{"num_tokens": 4}, {"num_tokens": 6}]
+    seen = []
+
+    def run(num_tokens, **kwargs):
+        count = num_tokens // 2
+        seen.append(count)
+        table = torch.arange(count, dtype=torch.int32).view(-1, 1)
+        assert runner.step_timing is collector
+        calibration = runner.model_state.c2_calibration
+        assert calibration is not None
+        calibration.prepare((table,), count)
+        assert table.flatten().tolist() == ([1, 2] if count == 2 else [0, 0, 0])
+        if fail:
+            raise RuntimeError("dummy forward failed")
+
+    monkeypatch.setattr(runner, "_dummy_run", run)
+    if fail:
+        with pytest.raises(RuntimeError, match="dummy forward failed"):
+            runner.profile_adaptive_verification()
+        manager.set_initial_cost_curves.assert_not_called()
+    else:
+        runner.profile_adaptive_verification()
+        assert seen == [2, 3]
+        manager.set_initial_cost_curves.assert_called_once_with([valid])
+    assert runner.step_timing is collector
+    assert runner.model_state.c2_calibration is None
 
 
 def _adaptive_manager_kwargs(groups, enabled=True, steps=3):
@@ -273,13 +319,19 @@ def test_adaptive_verification_admission(cpu_manager_resources, monkeypatch, ena
             assert manager is None
 
 
-@pytest.mark.parametrize("pcp_size", [1, 2])
+@pytest.mark.parametrize(
+    "pcp_size,dcp_size,shard_sampling", [(1, 1, False), (1, 1, True), (2, 1, False), (2, 2, False)]
+)
 @pytest.mark.parametrize("enabled", [False, True])
-def test_adaptive_verification_manager_initialization(cpu_manager_resources, monkeypatch, enabled, pcp_size):
+def test_adaptive_verification_manager_initialization(
+    cpu_manager_resources, monkeypatch, enabled, pcp_size, dcp_size, shard_sampling
+):
     kwargs = _adaptive_manager_kwargs([_attn_group(AscendSFABackend, AscendSFAMetadataBuilder)], enabled=enabled)
     group = kwargs["attn_groups"][0][0]
     group.layer_names = ["target"]
     speculator = AscendMTPSpeculator.__new__(AscendMTPSpeculator)
+    speculator.speculative_config = kwargs["vllm_config"].speculative_config
+    speculator.speculative_config.prefill_context_kv_only = False
     speculator.draft_attn_layer_names = {"draft"}
     speculator.enable_adaptive_verification = enabled
     cache_spec = SimpleNamespace(
@@ -290,7 +342,12 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         max_num_blocks_per_req=lambda *args: 1,
     )
     runner = SimpleNamespace(
-        parallel_config=SimpleNamespace(cp_kv_cache_interleave_size=1, prefill_context_parallel_size=pcp_size),
+        parallel_config=SimpleNamespace(
+            cp_kv_cache_interleave_size=1,
+            prefill_context_parallel_size=pcp_size,
+            decode_context_parallel_size=dcp_size,
+            pcp_shard_decode_requests=pcp_size > 1 and dcp_size == 1,
+        ),
         is_encoder_decoder=False,
         max_model_len=128,
         speculator=speculator,
@@ -306,9 +363,9 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         vocab_size=128,
         max_num_reqs=2,
         max_num_tokens=16,
-        dcp_size=1,
+        dcp_size=dcp_size,
         dcp_rank=0,
-        batch_sharder=None,
+        batch_sharder=object() if shard_sampling else None,
     )
     upstream = patch_model_runner.upstream
     monkeypatch.setattr(
@@ -341,7 +398,8 @@ def test_adaptive_verification_manager_initialization(cpu_manager_resources, mon
         GPUModelRunner.initialize_kv_cache(runner, cache_config)
     manager_call.assert_called_once()
     assert manager_call.call_args.kwargs["enable_adaptive_verification"] is enabled
-    assert manager_call.call_args.kwargs["copy_admitted_drafts_to_host"] is False
+    copy_counts = shard_sampling or runner.parallel_config.pcp_shard_decode_requests
+    assert manager_call.call_args.kwargs["copy_admitted_drafts_to_host"] is copy_counts
     assert manager_call.call_args.kwargs["target_layer_names"] == {"target"}
     assert "pcp_group" not in manager_call.call_args.kwargs
     assert (runner.adaptive_verification is not None) is enabled
@@ -428,14 +486,26 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert kernel.call_count == int(enabled)
     if enabled:
         prediction_args = kernels["_predict_kernel"].call_args.args
-        assert prediction_args[4] is speculator.draft_token_confidence_probs
-        torch.testing.assert_close(prediction_args[12], prediction_mapping)
-        torch.testing.assert_close(prediction_args[14], prediction_step)
+        if vllm_version_is("0.35.0"):
+            assert prediction_args[4] is speculator.draft_token_confidence_probs
+            torch.testing.assert_close(prediction_args[12], prediction_mapping)
+            torch.testing.assert_close(prediction_args[14], prediction_step)
+        else:
+            assert prediction_args[4] is speculator.acceptance_estimator.valid
+            assert prediction_args[6] is speculator.draft_token_confidence_probs
+            torch.testing.assert_close(prediction_args[14], prediction_mapping)
+            torch.testing.assert_close(prediction_args[16], prediction_step)
         feedback_args = kernels["_accumulate_kernel"].call_args.args
         assert feedback_args[2] is mapping
         assert feedback_args[3] is sampled
         assert feedback_args[4] is rejected
         assert speculator.acceptance_estimator._steps_since_refit == 1
+
+
+def _budget_inputs():
+    if vllm_version_is("0.35.0"):
+        return ({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]})
+    return (np.array([4, 4]), np.array([3, 3]), np.array([0, 1]))
 
 
 def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
@@ -445,19 +515,28 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     monkeypatch.setattr(adaptive, "get_tp_group", lambda: tp_group)
     # Supply a deterministic profile through the real cost-table builder.
     manager.set_cost_curves([(1, 1.0), (2, 1.0)], [(n, float(n)) for n in range(1, 17)])
-    scheduled, drafts = {"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]}
+    budget_inputs = _budget_inputs()
     batch = SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([1, 0]))
     high = torch.full((2, 3), 0.99)
     low = torch.tensor([[0.01, 0.02, 0.03], [0.02, 0.01, 0.03]])
     manager.record_confidences(high, batch)
-    assert manager.get_num_tokens(scheduled, drafts) == 8
+    assert manager.get_num_tokens(*budget_inputs) == 8
     manager.record_confidences(low, batch)
     torch.testing.assert_close(manager._confidence_probs, low.flip(0))
     # The double buffer reads the preceding step, not the just-recorded values.
-    assert manager.get_num_tokens(scheduled, drafts) == 8
+    assert manager.get_num_tokens(*budget_inputs) == 8
     manager.record_confidences(low, batch)
-    assert manager.get_num_tokens(scheduled, drafts) == 2
-    assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
+    assert manager.get_num_tokens(*budget_inputs) == 2
+    if vllm_version_is("0.35.0"):
+        assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
+    else:
+        drafts, non_drafts, budget = manager._batch_budget
+        np.testing.assert_array_equal(drafts, [3, 3])
+        np.testing.assert_array_equal(non_drafts, [1, 1])
+        assert budget == 0
+        descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
+        assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
+        assert manager._batch_budget[2] == 3
 
 
 @pytest.mark.parametrize("budget", [0, 3, 6])
@@ -469,7 +548,10 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     tp_group.broadcast_object.side_effect = lambda value, src: value
     pcp_group = Mock()
     pcp_group.world_size = 2
-    pcp_group.broadcast_object.side_effect = [leader_curves, budget]
+    if vllm_version_is("0.35.0"):
+        pcp_group.broadcast_object.side_effect = [leader_curves, budget]
+    else:
+        pcp_group.broadcast_object.side_effect = [(*leader_curves, 0.25), (budget, 0.5)]
 
     def receive_leader_counts(capacities, src):
         capacities.copy_(torch.tensor([1, 2], dtype=torch.int32))
@@ -477,15 +559,17 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     pcp_group.broadcast.side_effect = receive_leader_counts
     monkeypatch.setattr(adaptive_patch, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(adaptive_patch, "get_pcp_group", lambda: pcp_group)
-    monkeypatch.setattr(adaptive, "get_tp_group", adaptive_patch.get_adaptive_verification_group)
-    manager = adaptive.maybe_create_adaptive_verification_manager(**kwargs)
+    manager = adaptive.maybe_create_adaptive_verification_manager(**kwargs, copy_admitted_drafts_to_host=True)
     manager.set_cost_curves([(1, 100.0), (2, 200.0)], [(1, 200.0), (16, 300.0)])
     expected = adaptive.build_cost_tables_from_curves(*leader_curves, 2, 16)
     for actual_table, expected_table in zip(manager.cost_tables, expected):
         np.testing.assert_array_equal(actual_table, expected_table)
 
-    assert manager.get_num_tokens({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]}) == 2 + budget
-    assert pcp_group.broadcast_object.call_count == 2
+    assert manager.get_num_tokens(*_budget_inputs()) == 2 + budget
+    assert tp_group.broadcast_object.call_count == pcp_group.broadcast_object.call_count == 2
+    if not vllm_version_is("0.35.0"):
+        assert manager.kv_cost_ms_per_token == 0.25
+        assert manager._draft_stop_threshold == 0.5
 
     # Substitute only the device-ranking kernel and async transfer. The real
     # reallocation method must broadcast counts before building both offsets.
@@ -494,105 +578,18 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     )
     monkeypatch.setattr(adaptive, "_assign_draft_token_budget_kernel", Mock(__getitem__=Mock(return_value=rank_drafts)))
     monkeypatch.setattr(adaptive, "async_tensor_h2d", lambda value, out: out.copy_(torch.as_tensor(value)))
-    logits, queries, actual_budget, admitted = manager.reallocate_drafts(["a", "b"], torch.tensor([0, 1]))
+    mapping = torch.tensor([0, 1])
+    inputs = (["a", "b"], mapping) if vllm_version_is("0.35.0") else (mapping,)
+    logits, queries, actual_budget, admitted = manager.reallocate_drafts(*inputs)
     expected_offsets = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
     torch.testing.assert_close(queries, torch.tensor(expected_offsets, dtype=torch.int32))
     torch.testing.assert_close(logits, queries)
     assert actual_budget == budget
-    assert admitted is None
+    if budget == 3:
+        np.testing.assert_array_equal(admitted.wait(), [1, 2])
+    else:
+        assert admitted is None
     assert rank_drafts.call_count == tp_group.broadcast.call_count == pcp_group.broadcast.call_count == int(budget == 3)
-
-
-@pytest.mark.parametrize("budget", [0, 3, 6])
-def test_legacy_av_agrees_before_offsets_and_admitted_copy(budget):
-    """Older main must use the leader's total and counts before any consumer."""
-    group = Mock()
-    group.broadcast_object.return_value = budget
-    group.broadcast.side_effect = lambda counts, src: counts.copy_(torch.tensor([1, 2]))
-    module = SimpleNamespace(get_tp_group=lambda: group)
-    rank_drafts = Mock(side_effect=lambda probs, mapping, counts, budget, scratch: counts.copy_(torch.tensor([3, 0])))
-    module.assign_draft_token_budget = rank_drafts
-
-    class LegacyManager:
-        def get_num_tokens(self, scheduled, drafts):
-            self._batch_budget = {"a": 3, "b": 3}, {"a": 1, "b": 1}, 6
-            return 8
-
-        def reallocate_drafts(self):
-            _, non_drafts, admitted_budget = self._batch_budget
-            capacities = torch.full((2,), 3) if admitted_budget else torch.zeros(2, dtype=torch.int64)
-            if 0 < admitted_budget < 6:
-                module.assign_draft_token_budget(None, None, capacities, admitted_budget, None)
-            self._cu_num_logits = torch.cat((torch.zeros(1, dtype=torch.int64), (capacities + 1).cumsum(0)))
-            self.query_start_loc = torch.cat(
-                (torch.zeros(1, dtype=torch.int64), (capacities + torch.tensor(list(non_drafts.values()))).cumsum(0))
-            )
-            return self._cu_num_logits, self.query_start_loc, capacities.clone()
-
-    module.AdaptiveVerificationManager = LegacyManager
-    adaptive_patch._install_legacy_agreement(module)
-    first_get, first_reallocate = LegacyManager.get_num_tokens, LegacyManager.reallocate_drafts
-    adaptive_patch._install_legacy_agreement(module)
-    assert LegacyManager.get_num_tokens is first_get
-    assert LegacyManager.reallocate_drafts is first_reallocate
-
-    # Warmup shares the kernel entry point, without the reallocation context.
-    module.assign_draft_token_budget(None, None, torch.zeros(2, dtype=torch.int64), 3, None)
-    group.broadcast.assert_not_called()
-    manager = LegacyManager()
-    assert manager.get_num_tokens({}, {}) == 2 + budget
-    logits, queries, admitted = manager.reallocate_drafts()
-    expected = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
-    assert logits.tolist() == queries.tolist() == expected
-    assert admitted.tolist() == {0: [0, 0], 3: [1, 2], 6: [3, 3]}[budget]
-    group.broadcast_object.assert_called_once_with(6, src=0)
-    assert group.broadcast.call_count == int(budget == 3)
-
-
-def test_legacy_av_restores_kernel_context_after_failure():
-    group = Mock()
-    rank_drafts = Mock(side_effect=RuntimeError("ranking failed"))
-    module = SimpleNamespace(get_tp_group=lambda: group, assign_draft_token_budget=rank_drafts)
-
-    class LegacyManager:
-        def get_num_tokens(self):
-            return module.get_tp_group().broadcast_object(1, src=0)
-
-        def reallocate_drafts(self):
-            module.assign_draft_token_budget(None, None, None, 1, None)
-
-    module.AdaptiveVerificationManager = LegacyManager
-    adaptive_patch._install_legacy_agreement(module)
-    with pytest.raises(RuntimeError, match="ranking failed"):
-        LegacyManager().reallocate_drafts()
-    rank_drafts.side_effect = None
-    rank_drafts.return_value = "warmup result"
-    assert module.assign_draft_token_budget(None, None, None, 1, None) == "warmup result"
-    group.broadcast.assert_not_called()
-
-
-def test_native_av_agreement_is_not_wrapped():
-    """Current upstream collectives must not run twice after patch/reload."""
-    group = Mock()
-    group.broadcast_object.return_value = 3
-    module = SimpleNamespace(get_tp_group=lambda: group, assign_draft_token_budget=Mock())
-
-    class NativeManager:
-        def get_num_tokens(self):
-            return module.get_tp_group().broadcast_object(6, src=0)
-
-        def reallocate_drafts(self, capacities):
-            module.get_tp_group().broadcast(capacities, src=0)
-
-    module.AdaptiveVerificationManager = NativeManager
-    original = NativeManager.get_num_tokens, NativeManager.reallocate_drafts, module.assign_draft_token_budget
-    adaptive_patch._install_legacy_agreement(module)
-    adaptive_patch._install_legacy_agreement(module)
-    assert original == (NativeManager.get_num_tokens, NativeManager.reallocate_drafts, module.assign_draft_token_budget)
-    manager = NativeManager()
-    assert manager.get_num_tokens() == 3
-    manager.reallocate_drafts(torch.tensor([1, 2]))
-    assert group.broadcast_object.call_count == group.broadcast.call_count == 1
 
 
 def test_adaptive_verification_without_pcp_preserves_tp_group(monkeypatch):

@@ -13,13 +13,17 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.structured_output import StructuredOutputManager
 
-from tests.ut.kv_offload.utils import create_model_runner_output, create_request, create_vllm_config
+from tests.ut.distributed.kv_transfer.kv_connector_utils import (
+    create_model_runner_output,
+    create_request,
+    create_vllm_config,
+)
 from vllm_ascend.core.kv_cache_compat import FullAttentionSpec, KVCacheGroupSpec, register_all_kvcache_specs
 from vllm_ascend.patch.platform import patch_adaptive_verification as admission_patch
 
 
 @pytest.mark.parametrize("adaptive", [False, True])
-@pytest.mark.parametrize("pcp,dcp", [(1, 1), (2, 1), (1, 2)])
+@pytest.mark.parametrize("pcp,dcp", [(1, 1), (2, 1), (1, 2), (2, 2)])
 @pytest.mark.parametrize("existing", [None, [3, 2, 1]])
 def test_adaptive_admission_policy_preserves_draft_limit(adaptive, pcp, dcp, existing):
     config = SimpleNamespace(

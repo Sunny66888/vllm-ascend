@@ -11,7 +11,7 @@ For a general introduction to these two strategies, see the upstream [vLLM Conte
 
 !!! warning "GQA DCP Support Removed"
 
-    Decode Context Parallelism (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+    Decode Context Parallel (DCP) for GQA models has been removed. GQA draft models maintain native TP sharding under target DCP. DCP for MLA and SFA models remains fully supported. See [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
 
 ## Supported Scenarios
 
@@ -21,9 +21,9 @@ PCP support is experimental. The following table shows the basic backend support
 
 | Attention Backend | Basic PCP | Prefix Caching + PCP | Chunked Prefill + PCP | MLAPO + PCP | Graph Mode + PCP | Speculative Decoding + PCP | P/D Disaggregation + PCP | KV Cache Pool + PCP | Sequence Parallelism (SP) + PCP |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
+| MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, see [layerwise support](#kv-cache-transfer)) | ✅ Full compatibility |
 | GQA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (Eagle3) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
-| SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
+| SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeConnectorV1`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, see [layerwise support](#kv-cache-transfer)) | ✅ Full compatibility |
 | DSA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (MTP and DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
 | DSA V4.1 | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | — Not applicable | 🟠 Partial compatibility (FULL not supported) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility (`MooncakeHybridConnector`, `MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
 | KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | Unverified | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | 🟠 Partial compatibility (MTP) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (`AscendStoreConnector`, non-layerwise) | ✅ Full compatibility |
@@ -38,7 +38,13 @@ PCP support is experimental. The following table shows the basic backend support
 
 KDA PCP requires its head count to be divisible by `TP × PCP`. Qwen3.8-Flash-Next PCP requires `DCP=1`, with GDN key/value head counts divisible by `TP × PCP`.
 
-### Decode Context Parallel
+!!! note "Legacy DSA-CP"
+
+    DSA-CP was supported only with Model Runner V1. Model Runner V2 does not support it.
+    When upgrading to V2, remove `enable_dsa_cp` from `--additional-config` and follow the
+    [PCP setup instructions](#pcp-usage) for supported configurations.
+
+### Decode Context Parallel { #decode-context-parallel }
 
 DCP supports eager and graph execution, prefix caching, chunked prefill, speculative decoding, P/D disaggregation, and stacking with PCP on the model and hardware combinations documented by vLLM Ascend. The following table shows whether each feature can be combined with DCP across devices and attention backends:
 
@@ -52,15 +58,20 @@ DCP supports eager and graph execution, prefix caching, chunked prefill, specula
 | 950PR&950DT Products | MLA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
 | 950PR&950DT Products | GQA | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported | ❌ Not supported |
 | 950PR&950DT Products | SFA | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility | ✅ Full compatibility |
+| 950PR&950DT Products | KDA + SFA/KPool (GLM-5.3-Flash) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ❌ Not supported | ❌ Not supported | ❌ Not supported |
+| 950PR&950DT Products | DSA V4.1 producer | ✅ Full compatibility | 🟠 Partial compatibility | ❌ Not supported | 🟠 Partial compatibility (P-side DCP) | 🟠 Partial compatibility (fixed-length DSpark) | ✅ Full compatibility |
 | 950PR&950DT Products | KDA + MLA (Kimi-K3) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | Unverified |
 | 950PR&950DT Products | KDA + SFA (Kimi-K3.1-Pro) | ✅ Full compatibility | ✅ Full compatibility | 🟠 Partial compatibility (`FULL_DECODE_ONLY`) | ✅ Full compatibility (`MooncakeConnectorV2`) | 🟠 Partial compatibility (DSpark) | ✅ Full compatibility |
 
 - ✅ **Full compatibility**: Combining the feature with DCP is supported.
 - 🟠 **Partial compatibility**: Combining the feature with DCP is supported with the stated limitations.
+- ❌ **Not supported**: Combining the feature with DCP is not supported on the listed device and attention backend.
+
+On Ascend 950, GLM-5.3-Flash DCP with an FP8 KPool indexer requires the [CANN PoolKeyIndexer score fix](https://github.com/hicann/ops-transformer/commit/b3cf9aabb02021287ce9e2cb7e4b5aeb0e82082d). Use the CANN 9.3.0.P253 operator package or another build that includes this fix. The earlier 9.3.0 build `V100R001C13B060` can pair candidate IDs with incorrect scores during the cross-rank Top-K merge.
 
 ## Usage { #usage }
 
-### Prefill Context Parallel
+### Prefill Context Parallel { #pcp-usage }
 
 Set `prefill_context_parallel_size` to the number of PCP ranks:
 
@@ -79,13 +90,14 @@ local ranks in the order you want them assigned.
 
 For supported models, decode requests are sharded when
 `--prefill-context-parallel-size` is greater than 1 and
-`--decode-context-parallel-size` is 1. Each decode request in a batch is
-assigned to one PCP rank in round-robin order, including during speculative
-target verification with fixed draft lengths. When adaptive verification is
-enabled, or `--decode-context-parallel-size` is greater than 1, decode requests
+`--decode-context-parallel-size` is 1. Each decode request stays on one PCP
+rank during target verification, including when adaptive verification is
+enabled. Fixed-width batches use round-robin assignment. Adaptive batches
+can use the admitted query lengths to balance work across ranks.
+When `--decode-context-parallel-size` is greater than 1, decode requests
 remain replicated across PCP ranks.
 
-When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP×PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
+When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP × PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 
 With PCP enabled, O-projection weight sharding is on by default for SFA-PCP O-projection and DSA-PCP two-stage O-projection (`wo_a`/`wo_b`). If the weight method or PCP partition does not support sharding, the option is disabled with a warning. Set `enable_pcp_o_proj_weight_sharding` to `false` to disable it. Other attention backends do not use this option. O-projection sharding is incompatible with fine-grained TP for the same modules.
 
@@ -141,36 +153,36 @@ a supported SFA or DeepSeek-V4 DSA model, and use `FULL_DECODE_ONLY` graphs:
 --compilation-config '{"cudagraph_mode": "FULL_DECODE_ONLY"}'
 ```
 
-All compatibility changes are contained in vLLM Ascend and use unmodified
-vLLM main. The Ascend platform adapter uses a constant per-batch draft limit
-to disable synthetic prompt-tail admission while retaining real drafts. The
-worker adapter extends the AV module's existing TP agreement to PCP without
-changing its factory interface. NPU integration and performance validation of
-this main-based port are still pending.
+TP and PCP ranks agree on the cost model, total draft budget and per-request
+admitted draft counts. The scheduler keeps real drafts and avoids adding
+synthetic drafts to prompt tails. The original scheduling limits remain
+available for capacity planning and sampling.
 
-Every PCP rank receives the entire compacted verification prefix; ordinary
-prefill tokens are still partitioned. For example, if requests A and B retain
-3 and 1 query tokens, both ranks receive `[A0, A1, A2, B0]`. A following long
-prefill request is split across the two ranks. Device query offsets `[0, 3, 4]`
-describe the actual attention boundaries. CPU offsets may instead be `[0, 2, 4]`
-as placeholders with the same total, while CPU scheduling lengths retain their
-original upper bounds for capacity planning. The CPU placeholders must never
-replace the device attention boundaries.
+With PCP alone, each rank verifies only its assigned decode requests. A
+partially admitted batch uses one host copy of the per-request counts before
+graph selection. Full and zero budgets already determine the lengths.
+On decode-only steps the runner tries to reduce the largest rank-local token
+count while keeping request counts within one of each other. It retains
+round-robin assignment if the peak would stay the same or increase.
 
-TP and PCP ranks agree on the cost curves, total draft budget and per-request
-admitted draft counts. Graph request capacity and uniform query width come from
-the selected graph descriptor, including steps that retain zero drafts. AV does
-not enable an unsupported attention backend, speculative method, or topology;
-the existing capability checks still apply. In particular, DeepSeek-V4.1 CP+AV,
-pipeline parallelism with AV, and general dynamic draft lengths remain outside
-this implementation's scope.
+For example, four requests with query lengths `[6, 1, 6, 1]` would give two
+ranks 12 and 2 tokens in round-robin order. Assigning requests A and D to one
+rank and B and C to the other gives each rank 7 tokens. The largest local
+token count determines the graph size. Graph padding uses unused request
+slots, preserving each real query boundary. Sampling sees the original
+global request order.
+
+With PCP and DCP together, each PCP rank verifies the entire compacted decode
+prefix. Long prefills still use the usual PCP partitioning in both modes.
+The attention backend and speculative method must support variable query
+lengths. Pipeline parallelism with AV and dynamic draft lengths remain
+outside the validated scope.
 
 The four-card regression is
 `tests/e2e/pull_request/four_card/context_parallel/test_accuracy_v2.py::test_sfa_pcp_adaptive_verification`.
-It compares AV OFF/ON outputs with PCP2 and DCP1/DCP4, checks that all four ranks
-actually trim drafts, and repeats generation to exercise prefix caching. Its
-test-only cost curves deliberately favor zero drafts; they are not performance
-tuning recommendations.
+It compares outputs with AV disabled and enabled, exercises zero and partial
+draft budgets, and checks request ownership and repeated generation with prefix
+caching. The forced budgets are used only for correctness testing.
 
 #### Constraints
 
@@ -183,13 +195,13 @@ tuning recommendations.
   and replicated DFlash/DFlash2 drafts.
 - PCP does not support `FULL` CUDA graphs; use eager mode, `PIECEWISE`, `FULL_AND_PIECEWISE`, or `FULL_DECODE_ONLY`.
 - Encoder-decoder models and LoRA are not supported with PCP.
-- PCP and DCP can be stacked for MLA and SFA. GQA does not support DCP. See
+- PCP and DCP can be stacked for MLA, SFA, and DSA V4.1 producers on Ascend 950. GQA does not support DCP. See
   [Combining PCP and DCP](#combining-pcp-and-dcp) for the supported sizes.
-- Adaptive verification with PCP requires the backend/graph support and Ascend
-  compatibility adapters described above.
+- Adaptive verification requires an attention backend that supports variable
+  query lengths. DCP without PCP remains unsupported for adaptive verification.
 - Dynamic draft lengths are outside the currently validated scope.
 
-### Decode Context Parallel
+### Decode Context Parallel { #dcp-usage }
 
 #### Standalone DCP (PCP=1)
 
@@ -223,7 +235,7 @@ When both PCP and DCP are enabled (`prefill_context_parallel_size>1` and `decode
 
 DCP reuses the ranks introduced by PCP and TP, so stacking DCP does not add ranks beyond the PCP world size. For example, `TP2 + PCP2 + DCP4` is a supported MLA/SFA topology.
 
-#### KV-cache Transfer
+#### KV-cache Transfer { #kv-cache-transfer }
 
 These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disaggregation.
 
@@ -236,8 +248,10 @@ These settings apply to standalone DCP and PCP+DCP with KV pooling or P/D disagg
         --kv-transfer-config '{...}'
     ```
 
-- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi K3.1 with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
+- **Manual.** Set `--cp-kv-cache-interleave-size` to the final KV cache block size. For Kimi-K3.1-Pro with FP8 KV cache and Mooncake pull, a smaller value also works if it divides the KV cache block size and is a positive multiple of the kernel block size.
 
-- Mooncake block-key layerwise KV pooling supports standalone DCP when the producer and consumer use the same DCP size. PCP and DCP cannot be enabled together for layerwise pooling, and cache groups whose block size is not scaled by DCP (sliding-window, recurrent/align-state, circular-buffer, ...) are not supported with DCP. The smallest cache-group block size must divide every other group block size, and `--prefix-match-unit` must be unset with DCP. GQA/MQA models do not support DCP. Hybrid DCP support is experimental. See [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
+- Mooncake block-key layerwise KV pooling supports standalone DCP. Models with `use_mla=True`, including sparse MLA models that use SFA, also support both topologies in [Combining PCP and DCP](#combining-pcp-and-dcp). Instances sharing layerwise objects must use the same TP, PCP, DCP, PP partition and KV interleave size. Each cache group must scale its block size with DCP, which excludes sliding-window, recurrent/align-state and circular-buffer groups. The smallest cache-group block size must divide every other group block size, and `--prefix-match-unit` must be unset with DCP. GQA/MQA models do not support DCP. Hybrid DCP support is experimental. See [Mooncake Layerwise KV Cache Pooling](mooncake_layerwise_adaptation_and_optimization.md#decode-context-parallelism-dcp).
+
+- For disaggregated SFA serving with DCP on Prefill and HiSparse on Decode, see [Prefill DCP with HiSparse on Decode](hisparse.md#prefill-dcp-with-hisparse-on-decode).
 
 For implementation details, see the [Context Parallel design document](../../developer_guide/Design_Documents/context_parallel.md).

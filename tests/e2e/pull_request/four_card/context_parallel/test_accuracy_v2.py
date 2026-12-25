@@ -209,13 +209,14 @@ class DCPQReplicationWorker:
         assert group.world_size == 2
         assert group.ranks == [0, 1]
         config = self.model_runner.vllm_config
-        implementations = [
-            layer.impl
-            for layer in config.compilation_config.static_forward_context.values()
-            if hasattr(getattr(layer, "impl", None), "dcp_q_replicate_enabled")
-        ]
+        # The MLA wrapper and its attention layer can expose the same backend.
+        implementations = {}
+        for layer in config.compilation_config.static_forward_context.values():
+            impl = getattr(layer, "impl", None)
+            if impl is not None and hasattr(impl, "dcp_q_replicate_enabled"):
+                implementations[id(impl)] = impl
         assert len(implementations) == config.model_config.hf_text_config.num_hidden_layers
-        assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations)
+        assert all(impl.dcp_q_replicate_enabled is enabled for impl in implementations.values())
         return group.rank_in_group
 
 
@@ -500,40 +501,83 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
 
 
 class AdaptivePCPWorker:
-    """Exercise real compaction with a deterministic, zero-draft cost optimum."""
+    """Observe the target batch after allocation and PCP partitioning."""
 
     model_runner: Any
 
-    def configure_adaptive_regression(self) -> None:
-        from vllm.v1.worker.gpu.spec_decode import adaptive_verification
-
-        from vllm_ascend.patch.worker.patch_adaptive_verification import AdaptiveVerificationGroup
-
+    def configure_adaptive_regression(self, dcp_size: int, adaptive: bool) -> None:
         runner = self.model_runner
+        pcp = runner.pcp_manager
+        sharded = dcp_size == 1
+        assert pcp.pcp_world_size == 2 and pcp.dcp_world_size == dcp_size
+        assert pcp.shard_decode_requests is sharded
         manager = runner.adaptive_verification
-        assert manager is not None
-        assert isinstance(adaptive_verification.get_tp_group(), AdaptiveVerificationGroup)
-        assert not runner.pcp_manager.is_decode_sharded
-        manager.set_cost_curves(
-            [(1, 1e-6), (runner.max_num_reqs, 1e-6)],
-            [(n, float(2**n)) for n in range(1, runner.max_num_tokens + 1)],
-        )
-        self.trimmed_steps = 0
-        get_num_tokens = manager.get_num_tokens
+        assert (manager is not None) is adaptive
+        self.allocations = 0
+        self.av_steps = 0
+        if adaptive:
+            from vllm.v1.worker.gpu.spec_decode import adaptive_verification
 
-        def observe_budget(scheduled, drafts):
-            total = get_num_tokens(scheduled, drafts)
-            if total < sum(scheduled.values()):
-                self.trimmed_steps += 1
-            return total
+            from vllm_ascend.patch.worker.patch_adaptive_verification import AdaptiveVerificationGroup
 
-        manager.get_num_tokens = observe_budget
+            assert isinstance(adaptive_verification.get_tp_group(), AdaptiveVerificationGroup)
+            reallocate = manager.reallocate_drafts
 
-    def get_adaptive_trimmed_steps(self) -> int:
-        return self.trimmed_steps
+            # v0.35.0 also passes request IDs. Main allocates in batch order.
+            def count_allocation(*args, **kwargs):
+                self.allocations += 1
+                return reallocate(*args, **kwargs)
+
+            manager.reallocate_drafts = count_allocation
+
+        partition = pcp.partition_batch
+
+        def observe_partition(input_batch, batch_desc):
+            local = partition(input_batch, batch_desc)
+            drafts = input_batch.num_draft_tokens_per_req
+            if input_batch.is_dummy or drafts is None:
+                return local
+            if adaptive:
+                self.av_steps += 1
+                plan = pcp.sharded_av
+                assert (plan is not None) is sharded
+                if plan is not None:
+                    assert input_batch.idx_mapping is plan.idx_mapping
+                    assert input_batch.num_admitted_draft_tokens is plan.allocation[3]
+            if input_batch.has_prefill or input_batch.num_reqs != self.expected_reqs:
+                return local
+            if sharded:
+                assert 0 < local.num_tokens < input_batch.num_tokens
+                assert local.num_reqs == 1
+            else:
+                assert local.num_tokens == input_batch.num_tokens
+                assert local.num_reqs == input_batch.num_reqs
+            if not adaptive or input_batch.num_draft_tokens == self.expected_budget < int(drafts.sum()):
+                self.matching_steps += 1
+                if adaptive and sharded and self.expected_budget:
+                    assert input_batch.num_admitted_draft_tokens is not None
+            return local
+
+        pcp.partition_batch = observe_partition
+
+    def set_adaptive_test_budget(self, num_reqs: int, budget: int) -> None:
+        self.expected_reqs = num_reqs
+        self.expected_budget = budget
+        self.matching_steps = 0
+        manager = self.model_runner.adaptive_verification
+        if manager is not None:
+            # Flat cost through the anchors plus the requested drafts, then
+            # a steep increase. The real AV allocator still picks the winner.
+            limit = num_reqs + budget
+            manager.set_cost_curves([(1, 1.0)], [(limit, 1.0), (limit + 1, 100.0)])
+
+    def get_adaptive_matching_steps(self) -> int:
+        # A sharded step must reuse its pre-dispatch allocation in prepare_inputs.
+        assert self.allocations == self.av_steps
+        return self.matching_steps
 
 
-@pytest.mark.parametrize("dcp_size", [1, 4])
+@pytest.mark.parametrize("dcp_size", [1, 2], ids=["sharded", "replicated"])
 @pytest.mark.e2e_model(DSV3_2_MODEL)
 @pytest.mark.e2e_coverage(
     arch="moe",
@@ -572,16 +616,20 @@ def test_sfa_pcp_adaptive_verification(dcp_size: int) -> None:
             },
         }
         with VllmRunner(DSV3_2_MODEL, **kwargs) as runner:
-            if adaptive:
-                runner.model.collective_rpc("configure_adaptive_regression")
+            runner.model.collective_rpc("configure_adaptive_regression", args=(dcp_size, adaptive))
             generations = []
-            for _ in range(2):
-                outputs = runner.generate_greedy_logprobs(prompts, 16, num_logprobs=None)
-                token_ids = [ids for ids, _, _ in outputs]
-                assert len(token_ids) == len(prompts) and all(token_ids)
+            # The cached pass admits one draft across two decode requests,
+            # forcing different widths on the two owners when DCP is off.
+            for budget in (0, 1):
+                runner.model.collective_rpc("set_adaptive_test_budget", args=(len(prompts), budget))
+                # Keep both requests alive while the longer prompt finishes
+                # chunked prefill, even when the shorter request samples EOS.
+                sampling = SamplingParams(temperature=0.0, max_tokens=16, ignore_eos=True)
+                outputs = runner.model.generate(prompts, sampling)
+                token_ids = [output.outputs[0].token_ids for output in outputs]
+                assert len(token_ids) == len(prompts) and all(len(ids) == sampling.max_tokens for ids in token_ids)
                 generations.append(token_ids)
-            if adaptive:
-                counts = runner.model.collective_rpc("get_adaptive_trimmed_steps")
+                counts = runner.model.collective_rpc("get_adaptive_matching_steps")
                 assert len(counts) == 4 and min(counts) > 0
                 assert len(set(counts)) == 1
             results.append(generations)

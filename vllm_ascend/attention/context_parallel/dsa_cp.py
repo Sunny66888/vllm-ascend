@@ -5,15 +5,13 @@
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
+import numpy as np
 import torch
 from vllm.config import VllmConfig
 from vllm.distributed import get_pcp_group, get_tp_group
 from vllm.logger import logger
-from vllm.v1.attention.backend import AttentionCGSupport
-from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_ascend.attention import dsa_v1
-from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.attention.dsa_attn_kv_plan import (
     get_dsa_attn_kv_plan,
 )
@@ -27,7 +25,6 @@ from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     apply_prefill_as_decode_mask,
     has_requests_to_run_as_prefill,
-    uses_pcp_sharded_layout,
 )
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec
 from vllm_ascend.device.device_op import DeviceOperator
@@ -110,23 +107,14 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
             metadata_cls=AscendDSAMetadata,
         )
         self._pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
-        self.use_pcp = self._pcp_world_size > 1
         self._pcp_rank = get_pcp_group().rank_in_group
-        self._is_decode_sharded = is_pcp_decode_sharding_enabled(vllm_config)
+        self._is_decode_sharded = vllm_config.parallel_config.pcp_shard_decode_requests
         self._hidden_restore_idx_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int64,
             device=device,
         )
         self._global_rope_buffers: dict[tuple[str, str], tuple[torch.Tensor, torch.Tensor]] = {}
-
-    @classmethod
-    def get_cudagraph_support(
-        cls: type["AscendDSAPCPMetadataBuilder"],
-        vllm_config: VllmConfig,
-        kv_cache_spec: AttentionSpec,
-    ) -> AttentionCGSupport:
-        return super().get_cudagraph_support(vllm_config, kv_cache_spec)
 
     def _prepare_graph_pcp_context(
         self,
@@ -192,7 +180,9 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         ``num_actual_reqs`` remains 2, and the two padded slot mappings remain
         invalid.
         """
-        if num_actual_reqs is None:
+        # Equal runtime lengths (including zero drafts) cannot distinguish a
+        # variable graph from a fixed-width graph. Use the selected descriptor.
+        if uniform_query_len is None or num_actual_reqs is None:
             return common_attn_metadata
         num_reqs = common_attn_metadata.num_reqs
         if num_reqs <= num_actual_reqs:
@@ -202,12 +192,6 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         if is_prefilling is not None and bool(is_prefilling.any()):
             return common_attn_metadata
 
-        # Only the selected uniform FULL descriptor authorizes expansion.
-        # Equal runtime lengths (or zero drafts) do not identify a graph family.
-        if uniform_query_len is None:
-            return common_attn_metadata
-
-        # Fixed-width FULL_DECODE_ONLY graphs expand padding offsets.
         query_len = uniform_query_len
         padded_offsets = slice(num_actual_reqs + 1, num_reqs + 1)
         padding_start = (num_actual_reqs + 1) * query_len
@@ -248,16 +232,20 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
     ) -> AscendCommonAttentionMetadata:
         global_batch = pcp_context.global_batch
         num_reqs = global_batch.num_reqs_after_padding
+        # After adaptive verification the scheduler still reports the original
+        # draft widths. Only the live offsets describe the cache update rows.
+        query_start_loc_np = global_batch.query_start_loc_np
+        query_lens = np.diff(query_start_loc_np[: global_batch.num_reqs + 1])
         return AscendCommonAttentionMetadata(
             query_start_loc=global_batch.query_start_loc,
-            query_start_loc_cpu=torch.from_numpy(global_batch.query_start_loc_np),
+            query_start_loc_cpu=torch.from_numpy(query_start_loc_np),
             seq_lens=global_batch.seq_lens[:num_reqs],
             seq_lens_cpu=torch.from_numpy(global_batch.seq_lens_np)[:num_reqs],
             seq_lens_cpu_upper_bound=global_batch.seq_lens_cpu_upper_bound[:num_reqs],
             num_computed_tokens_cpu=torch.from_numpy(global_batch.num_computed_tokens_np),
             num_reqs=num_reqs,
             num_actual_tokens=global_batch.num_tokens,
-            max_query_len=int(global_batch.num_scheduled_tokens.max()),
+            max_query_len=int(query_lens.max(initial=0)),
             max_seq_len=local_common_attn_metadata.max_seq_len,
             block_table_tensor=pcp_context.global_block_tables[cache_group_idx],
             slot_mapping=pcp_context.global_slot_mappings[cache_group_idx],
@@ -351,13 +339,9 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
         full_graph_mode: bool = False,
         **kwargs: Any,
     ) -> AscendDSAMetadata:
-        pcp_context = common_attn_metadata.pcp_context
-        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
         assert common_ratio_to_sas_metadata is not None
-        if not uses_pcp_sharded_layout(common_attn_metadata, self.use_pcp):
-            # Without a PCP context the batch runs replicated on every rank,
-            # like a PCP=1 model (e.g. a replicated draft decode), so build the
-            # ordinary DSA metadata that the impl executes without PCP.
+        if not common_attn_metadata.pcp_partitioned:
+            # Replicated draft decode uses the ordinary metadata on every rank.
             return super().build(
                 common_prefix_len,
                 common_attn_metadata,
@@ -367,8 +351,9 @@ class AscendDSAPCPMetadataBuilder(AscendDSAMetadataBuilder):
                 full_graph_mode=full_graph_mode,
                 **kwargs,
             )
-        assert pcp_context is not None
-        assert pcp_cache_group_idx is not None
+        pcp_context = common_attn_metadata.pcp_context
+        pcp_cache_group_idx = common_attn_metadata.pcp_cache_group_idx
+        assert pcp_context is not None and pcp_cache_group_idx is not None
         has_prefill = has_requests_to_run_as_prefill(pcp_context.global_batch)
         # Replicated decode stays on the local metadata path. Sharded decode
         # owns different requests per rank, so it still needs global metadata.
@@ -551,7 +536,7 @@ class AscendDSAPCPImpl(AscendDSAImpl):
             pool=self.o_proj_full_pools,
             pool_key=self.o_proj_weight_switch_pool_key,
             project_full=super()._forward_o_proj,
-            decode_sharded=is_pcp_decode_sharding_enabled(self.vllm_config),
+            decode_sharded=self.vllm_config.parallel_config.pcp_shard_decode_requests,
             input_layer=self.wo_a,
             input_projection=self._wo_a_bmm,
             num_input_groups=self.n_local_groups,

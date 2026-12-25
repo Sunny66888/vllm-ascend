@@ -9,7 +9,6 @@ from vllm.v1.worker.gpu import model_runner as upstream
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp as _dispatch_cg_and_sync_dp
 
 from vllm_ascend.ascend_config import get_ascend_config
-from vllm_ascend.attention.context_parallel.common_cp import is_pcp_decode_sharding_enabled
 from vllm_ascend.core.kv_cache_interface import AscendSFAIndexerCacheSpec
 from vllm_ascend.utils import pad_num_tokens, vllm_version_is
 from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
@@ -20,10 +19,15 @@ from vllm_ascend.worker.utils import copy_kv_cache_blocks_inplace
 def dispatch_cg_and_sync_dp(cudagraph_manager, num_reqs, num_tokens, uniform_token_count, *args, **kwargs):
     vllm_config = getattr(cudagraph_manager, "vllm_config", None)
     parallel_config = vllm_config.parallel_config if vllm_config is not None else None
-    if uniform_token_count and parallel_config is not None and is_pcp_decode_sharding_enabled(vllm_config):
-        # num_tokens is already the largest rank-local count, and each sharded
-        # decode request stays whole on one rank.
-        num_reqs = num_tokens // uniform_token_count
+    if parallel_config is not None and parallel_config.pcp_shard_decode_requests:
+        if uniform_token_count:
+            # num_tokens is already the largest rank-local count.
+            num_reqs = num_tokens // uniform_token_count
+        elif getattr(cudagraph_manager, "varlen_decode", False) and kwargs.get("max_query_len") is not None:
+            # Both round-robin and width-balanced decode give each rank at most
+            # ceil(N / P) requests. Global N can exceed the local token bucket.
+            size = parallel_config.prefill_context_parallel_size
+            num_reqs = (num_reqs + size - 1) // size
     if (
         vllm_config is not None
         and parallel_config.prefill_context_parallel_size == 1
@@ -70,44 +74,23 @@ def initialize_kv_cache(
     dcp_sharded = []
     sliding_window_reach = []
     for kv_cache_group in kv_cache_config.kv_cache_groups:
-        if not vllm_version_is("0.34.0"):
-            block_sizes.append(kv_cache_group.block_size)
-            slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
-            dcp_sharded.append(kv_cache_group.dcp_sharded)
-            sliding_window_reach.append(kv_cache_group.sliding_window_reach)
-            max_num_blocks_per_group.append(
-                kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len)
-            )
-            continue
-        spec = kv_cache_group.kv_cache_spec
-        block_sizes.append(spec.block_size)
-        layer_spec = spec.first_spec if isinstance(spec, upstream.UniformTypeKVCacheSpecs) else spec
-        slot_mapping_enabled.append(layer_spec.uses_slot_mapping)
-        dcp_sharded.append(spec.dcp_sharded)
-        sliding_window_reach.append(
-            layer_spec.num_retained_tokens if isinstance(layer_spec, upstream.SlidingWindowSpec) else 0
-        )
-        # Let each cache type account for CP. Attention KV is DCP-sharded,
-        # while Mamba/GDN recurrent state is replicated across DCP ranks.
-        max_num_blocks = spec.max_num_blocks_per_req(self.vllm_config, block_table_max_model_len)
-        # Preserve each cache type's alignment requirements after applying
-        # its topology-aware block-table width.
-        max_num_blocks = upstream.get_block_table_width(
-            max_num_blocks,
-            spec.block_size,
-            token_alignment=spec.block_table_token_alignment,
-        )
-        max_num_blocks_per_group.append(max_num_blocks)
+        block_sizes.append(kv_cache_group.block_size)
+        slot_mapping_enabled.append(kv_cache_group.uses_slot_mapping)
+        dcp_sharded.append(kv_cache_group.dcp_sharded)
+        sliding_window_reach.append(kv_cache_group.sliding_window_reach)
+        max_num_blocks_per_group.append(kv_cache_group.block_table_width(self.vllm_config, block_table_max_model_len))
 
     target_attn_layer_names = None
+    draft_attn_layer_names = None
+    no_attn_metadata_layer_names: set[str] = set()
     if isinstance(self.speculator, upstream.DraftModelSpeculator):
+        draft_attn_layer_names = self.speculator.draft_attn_layer_names
         # Adaptive verification validates target attention separately.
         target_attn_layer_names = {
             layer_name for group in self.kv_cache_config.kv_cache_groups for layer_name in group.layer_names
-        } - self.speculator.draft_attn_layer_names
-    draft_attn_layer_names = None
-    if isinstance(self.speculator, upstream.DraftModelSpeculator):
-        draft_attn_layer_names = self.speculator.draft_attn_layer_names
+        } - draft_attn_layer_names
+        if self.speculator.speculative_config.prefill_context_kv_only:
+            no_attn_metadata_layer_names = draft_attn_layer_names
     # Metadata builders select attention kernels that need JIT warmup.
     with self.jit_warmup_registry.activate():
         (
@@ -119,6 +102,7 @@ def initialize_kv_cache(
             self.vllm_config,
             self.device,
             draft_layer_names=draft_attn_layer_names,
+            no_attn_metadata_layer_names=no_attn_metadata_layer_names,
         )
     additional_attn_cg_support = self.model_state.get_additional_cg_support()
     attn_cg_support = attn_cg_support.narrow(*additional_attn_cg_support)
@@ -134,10 +118,9 @@ def initialize_kv_cache(
         vllm_config=self.vllm_config,
         target_layer_names=target_attn_layer_names,
         additional_attn_cg_support=additional_attn_cg_support,
-        # Batch-sharded sampling builds its host-side all-to-all plan from
-        # per-request logit counts, so it needs the device-side admitted draft
-        # split whenever the adaptive budget binds.
-        copy_admitted_drafts_to_host=self.batch_sharder is not None,
+        # Both the sampling exchange and PCP graph dispatch need exact
+        # per-request counts when only part of the draft budget is admitted.
+        copy_admitted_drafts_to_host=self.batch_sharder is not None or self.parallel_config.pcp_shard_decode_requests,
     )
 
     # V2 block tables now hold manager blocks. AttentionGroup maps each
@@ -209,7 +192,7 @@ def initialize_kv_cache(
             self.block_tables,
             self.input_buffers,
             self.attn_groups,
-            **({} if vllm_version_is("0.34.0") else {"kernel_block_sizes": self.kernel_block_sizes}),
+            kernel_block_sizes=self.kernel_block_sizes,
         )
     if self.speculator is not None:
         # After set_attn, so the speculator can size its cudagraph mode
@@ -255,16 +238,21 @@ def initialize_kv_cache(
         # Mirror upstream core: consumers (e.g. xlite) need layer names to filter caches by spec.
         self.kv_caches_by_layer = kv_caches_dict
     self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
-    # Model-state initialization may allocate ReplaySSM trackers. Collect the
-    # final tensors after that binding so scheduler copies keep live references.
-    self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
-        self.compilation_config.static_forward_context
-    )
+    if vllm_version_is("0.35.0"):
+        # The candidate keeps trackers separate. Main includes them in the
+        # Mamba cache views already held by self.kv_caches (vLLM #65510).
+        self.replayssm_block_copy_tensors = upstream.get_replayssm_block_copy_tensors(
+            self.compilation_config.static_forward_context
+        )
     if is_profiling:
         self.kv_connector = upstream.NO_OP_KV_CONNECTOR
     else:
-        self.kv_caches_by_layer = kv_caches_dict
-        self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
+        if vllm_version_is("0.35.0"):
+            self.kv_connector = upstream.get_kv_connector(self.vllm_config, kv_caches_dict)
+        else:
+            self.kv_connector = upstream.get_kv_connector(
+                self.vllm_config, self.kv_cache_config, kv_caches_dict, self.output_copy_stream
+            )
         # vLLM main carries routed-experts output through the AuxOutput
         # connector, which the V2 NPUModelRunner relies on via super().
         if self.vllm_config.aux_output_config.enabled:
