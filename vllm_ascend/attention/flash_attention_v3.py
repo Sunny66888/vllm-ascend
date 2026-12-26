@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_layout import KVCacheLayout
 
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.context_parallel.common_cp import get_cp_max_num_reqs, get_pcp_num_replicated_tokens
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -59,7 +60,7 @@ def _uses_hnd_kv_cache(config: VllmConfig | None = None) -> bool:
     return envs_vllm.VLLM_KV_CACHE_LAYOUT in ("LBHNC", "HND", "BLHNC")
 
 
-class AscendFlashAttentionBackend(AttentionBackend):
+class AscendFlashAttentionBackend(AttentionBackend, KVCacheBackend):
     accept_output_buffer = True
     # Both model runners use the attention layer's cache-update contract.
     # FA3 writes K/V inside forward, before reading the paged cache.

@@ -47,6 +47,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import use_local_topk_output
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -279,7 +280,7 @@ class AscendSFAIndexerCache(DeepseekV32IndexerCache):
         return self.backend_cls
 
 
-class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
+class AscendSFAIndexerBackend(nn.Module, AttentionBackend, KVCacheBackend[KVCacheSpec]):
     """Backend and impl for split SFA indexer cache layers - one class per
     indexer family, two interfaces:
 
@@ -310,8 +311,8 @@ class AscendSFAIndexerBackend(nn.Module, AttentionBackend):
 
     accept_output_buffer: bool = True
 
-    @staticmethod
-    def uses_contiguous_cache_components(spec: KVCacheSpec | None = None) -> bool:
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: KVCacheSpec | None = None) -> bool:
         return getattr(spec, "contiguous_cache_components", True)
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None because

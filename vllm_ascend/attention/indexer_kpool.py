@@ -44,6 +44,7 @@ from vllm_ascend.attention.context_parallel.sfa_dcp_utils import (
     get_sfa_pcp_global_metadata,
 )
 from vllm_ascend.attention.context_parallel.sharded_indexer import distributed_topk
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -770,7 +771,7 @@ class AscendIndexerKPoolMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, **kwargs)
 
 
-class AscendIndexerKPoolBackend(AttentionBackend):
+class AscendIndexerKPoolBackend(AttentionBackend, KVCacheBackend):
     """Cache-only backend for the compressed indexer keys."""
 
     @staticmethod
@@ -982,7 +983,7 @@ class AscendIndexerKPoolTailMetadataBuilder(AttentionMetadataBuilder):
         return self.build(0, common_attn_metadata, fast_build=True, draft_index=draft_index, **kwargs)
 
 
-class AscendIndexerKPoolTailBackend(AttentionBackend):
+class AscendIndexerKPoolTailBackend(AttentionBackend, KVCacheBackend):
     """Cache-only backend for the GLM-Next compressor tail."""
 
     @staticmethod

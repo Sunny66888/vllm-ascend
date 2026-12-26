@@ -40,6 +40,7 @@ from vllm_ascend.attention.dsa_v1 import (
     dsv4_dsa_overlap_stream,
     get_dspark_num_query_per_req,
 )
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     KVCacheRuntimeShapes,
     is_dcp_enabled,
@@ -2173,7 +2174,7 @@ def _get_v41_role_builder(role: str):
     }[role]
 
 
-class DeepseekV41CacheBackend(AttentionBackend):
+class DeepseekV41CacheBackend(AttentionBackend, KVCacheBackend):
     """Cache-only backend: supplies layout and metadata, not an AttentionImpl."""
 
     @staticmethod

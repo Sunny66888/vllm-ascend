@@ -42,7 +42,6 @@ from vllm.model_executor.layers.attention.attention import Attention
 from vllm.model_executor.layers.attention.mla_attention import MLAAttention
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.utils.torch_utils import get_dtype_size
-from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadataBuilder
 from vllm.v1.attention.backends.utils import get_dcp_local_seq_lens
 from vllm.v1.kv_cache_interface import (
@@ -67,6 +66,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 from vllm_ascend.attention.dsa_attn_kv_plan import get_dsa_attn_kv_plan
 from vllm_ascend.attention.dsa_v1 import AscendDSAMetadataBuilder
 from vllm_ascend.attention.dsa_v41 import AscendDSAV41MetadataBuilder
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.sfa_v1 import AscendSFAMetadataBuilder
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
@@ -1437,11 +1437,6 @@ def _get_layer_kv_cache_spec(group_spec: KVCacheSpec, layer_name: str) -> KVCach
     return group_spec.kv_cache_specs[layer_name] if isinstance(group_spec, UniformTypeKVCacheSpecs) else group_spec
 
 
-def _uses_contiguous_cache_components(backend: type[AttentionBackend], layer_spec: KVCacheSpec) -> bool:
-    hook = getattr(backend, "uses_contiguous_cache_components", None)
-    return hook is not None and hook(layer_spec)
-
-
 def _supports_kv_cache_runtime_views(backend: Any, layer_spec: KVCacheSpec) -> bool:
     return (
         hasattr(backend, "get_runtime_shapes_and_dtypes")
@@ -1469,12 +1464,17 @@ def _has_contiguous_cache_in_cross_group_slot(
         if len({group_by_layer.get(name) for name in names} - {None}) > 1
         for name in names
     }
-    return bool(shared_layers) and any(
-        name in shared_layers
-        and _uses_contiguous_cache_components(group.backend, _get_layer_kv_cache_spec(group.kv_cache_spec, name))
-        for group in attn_groups
-        for name in group.layer_names
-    )
+    if not shared_layers:
+        return False
+    for group in attn_groups:
+        backend = KVCacheBackend.for_backend(group.backend)
+        for name in group.layer_names:
+            if name not in shared_layers:
+                continue
+            layer_spec = _get_layer_kv_cache_spec(group.kv_cache_spec, name)
+            if backend.uses_contiguous_cache_components(layer_spec):
+                return True
+    return False
 
 
 def create_kv_cache_runtime_views(
@@ -1510,6 +1510,7 @@ def create_kv_cache_runtime_views(
     for group, kernel_block_size in _runtime_cache_groups(attn_groups, kernel_block_sizes):
         spec = group.kv_cache_spec
         backend = group.backend
+        layout_backend = KVCacheBackend.for_backend(backend)
         get_shapes_and_dtypes = getattr(backend, "get_runtime_shapes_and_dtypes", None)
         for name in group.layer_names:
             layer_spec = _get_layer_kv_cache_spec(spec, name)
@@ -1521,7 +1522,7 @@ def create_kv_cache_runtime_views(
                     layout=layout,
                     kernel_block_size=kernel_block_size,
                 )
-                uses_contiguous = _uses_contiguous_cache_components(backend, layer_spec)
+                uses_contiguous = layout_backend.uses_contiguous_cache_components(layer_spec)
             elif isinstance(layer_spec, MambaSpec):
                 # Upstream Mamba/GDN backends do not implement Ascend's hook;
                 # their multi-state shapes and dtypes live directly on MambaSpec.

@@ -53,6 +53,7 @@ from vllm_ascend.attention.flashmla import (
     get_flashmla_ops,
     split_flashmla_requests,
 )
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     ATTENTION_UPDATE_MAX_INPUTS,
     MLA_FLASH_SUPPORTED_Q_HEADS,
@@ -127,7 +128,7 @@ def _quantize_flashmla_kv_rows(pages, num_tokens, scale):
     return torch_npu.npu_quantize(rows.flatten(1).float(), scale, None, torch.float8_e4m3fn, -1, False).view_as(rows)
 
 
-class AscendMLABackend(AttentionBackend):
+class AscendMLABackend(AttentionBackend, KVCacheBackend[AscendMLAAttentionSpec]):
     accept_output_buffer: bool = True
 
     @staticmethod
@@ -159,8 +160,8 @@ class AscendMLABackend(AttentionBackend):
     ) -> tuple[int, ...]:
         return num_blocks, block_size, num_kv_heads, head_size
 
-    @staticmethod
-    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AscendMLAAttentionSpec) -> bool:
         return spec.contiguous_cache_components
 
     @staticmethod

@@ -13,6 +13,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.attention import MLAAttention
 from vllm.utils.torch_utils import get_dtype_size
 from vllm.v1.attention.backend import MultipleOf
+from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager, SlidingWindowManager
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
@@ -4673,8 +4674,9 @@ def _assert_runtime_views_isolated(backing: torch.Tensor, views) -> None:
                 assert torch.count_nonzero(other) == 0
 
 
+@pytest.mark.parametrize("gdn_backend", [GDNAttentionBackend, AscendGDNAttentionBackend])
 @pytest.mark.parametrize("contiguous", [False, True])
-def test_cross_group_slot_respects_sfa_component_layout(contiguous):
+def test_cross_group_slot_respects_sfa_component_layout(contiguous, gdn_backend):
     sfa = AscendMLAAttentionSpec(
         block_size=128,
         num_kv_heads=1,
@@ -4685,18 +4687,33 @@ def test_cross_group_slot_respects_sfa_component_layout(contiguous):
         contiguous_cache_components=contiguous,
     )
     state = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,), page_size_padded=sfa.page_size_bytes)
-    config, _, groups, _ = _build_runtime_view_fixture(
-        [("gdn", state, AscendGDNAttentionBackend), ("sfa", sfa, AscendSFABackend)]
-    )
+    config, _, groups, _ = _build_runtime_view_fixture([("gdn", state, gdn_backend), ("sfa", sfa, AscendSFABackend)])
     assert not attn_utils._has_contiguous_cache_in_cross_group_slot(config, groups)
 
     config.kv_cache_tensors[1].offset = 0
     assert attn_utils._has_contiguous_cache_in_cross_group_slot(config, groups) is contiguous
 
 
-def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_legacy_backend_layout_matches_cross_group_decision(contiguous):
+    class LegacyBackend:
+        uses_contiguous_cache_components = contiguous
+        get_runtime_shapes_and_dtypes = AscendAttentionBackend.get_runtime_shapes_and_dtypes
 
+    spec = FullAttentionSpec(block_size=128, num_kv_heads=1, head_size=64, dtype=torch.bfloat16)
+    config, backing, groups, _ = _build_runtime_view_fixture(
+        [("legacy", spec, LegacyBackend), ("dense", spec, AscendAttentionBackend)]
+    )
+    caches = attn_utils.create_kv_cache_runtime_views(config, backing, groups, [128, 128], {})
+    key, value = caches["legacy"]
+    assert value.data_ptr() - key.data_ptr() == (key.nbytes if contiguous else key[0].nbytes)
+    assert LegacyBackend.uses_contiguous_cache_components is contiguous
+
+    config.kv_cache_tensors[1].offset = 0
+    assert attn_utils._has_contiguous_cache_in_cross_group_slot(config, groups) is contiguous
+
+
+def test_create_kv_cache_runtime_views_mamba_and_single_tensor_specs():
     mamba_spec = MambaSpec(
         block_size=128,
         shapes=((4, 16), (8, 8)),
@@ -4815,8 +4832,6 @@ def test_create_kv_cache_runtime_views_layouts_custom_quant_and_padded_split():
 
 def test_create_kv_cache_runtime_views_padded_hybrid_strided_and_contiguous_error():
     """Verify padded hybrid strided views and contiguous-padded errors."""
-    from vllm.v1.attention.backends.gdn_attn import GDNAttentionBackend
-
     full_spec = FullAttentionSpec(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.float16)
     padded_full_spec = replace(full_spec, page_size_padded=full_spec.page_size_bytes + 128)
     mamba_spec = MambaSpec(block_size=128, shapes=((4, 16),), dtypes=(torch.bfloat16,))

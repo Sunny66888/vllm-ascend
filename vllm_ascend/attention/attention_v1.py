@@ -47,6 +47,7 @@ from vllm_ascend.attention.attention_mask import AttentionMaskBuilder
 from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.utils import (
     AscendCommonAttentionMetadata,
     KVCacheRuntimeShapes,
@@ -81,7 +82,7 @@ def _uses_hnd_kv_cache(vllm_config: VllmConfig | None) -> bool:
 
 
 @register_backend(AttentionBackendEnum.CUSTOM, "ASCEND")
-class AscendAttentionBackend(AttentionBackend):
+class AscendAttentionBackend(AttentionBackend, KVCacheBackend):
     accept_output_buffer: bool = True
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so GQA (and its

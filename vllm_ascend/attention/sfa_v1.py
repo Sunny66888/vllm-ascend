@@ -34,6 +34,7 @@ from vllm_ascend.attention.context_parallel.common_cp import (
     get_pcp_num_replicated_tokens,
 )
 from vllm_ascend.attention.indexer import AscendSFAIndexerCache
+from vllm_ascend.attention.kv_cache_backend import KVCacheBackend
 from vllm_ascend.attention.sparse_flash_mla import (
     HIF8_QUANT_MODE,
     SMLA_QUANT_METADATA_SIZE,
@@ -467,11 +468,11 @@ def _get_config_bool(configs: tuple[Any, ...], attr: str) -> bool:
     return False
 
 
-class AscendSFABackend(AttentionBackend):
+class AscendSFABackend(AttentionBackend, KVCacheBackend[AscendMLAAttentionSpec]):
     accept_output_buffer: bool = True
 
-    @staticmethod
-    def uses_contiguous_cache_components(spec: AscendMLAAttentionSpec) -> bool:
+    @classmethod
+    def uses_contiguous_cache_components(cls, spec: AscendMLAAttentionSpec) -> bool:
         return spec.contiguous_cache_components
 
     # Keep AttentionBackend.supported_kv_cache_layouts() as None so SFA does not
