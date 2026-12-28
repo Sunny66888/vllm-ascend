@@ -27,7 +27,6 @@ from vllm_ascend.attention.indexer import AscendSFAIndexerBackend, AscendSFAInde
 from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAMetadataBuilder
 from vllm_ascend.patch.worker import patch_adaptive_verification as adaptive_patch
 from vllm_ascend.patch.worker import patch_model_runner
-from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
 from vllm_ascend.worker.v2.spec_decode.dflash import speculator as dflash_module
 from vllm_ascend.worker.v2.spec_decode.dflash2.speculator import AscendDFlash2Speculator
@@ -486,15 +485,10 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
         assert kernel.call_count == int(enabled)
     if enabled:
         prediction_args = kernels["_predict_kernel"].call_args.args
-        if vllm_version_is("0.35.0"):
-            assert prediction_args[4] is speculator.draft_token_confidence_probs
-            torch.testing.assert_close(prediction_args[12], prediction_mapping)
-            torch.testing.assert_close(prediction_args[14], prediction_step)
-        else:
-            assert prediction_args[4] is speculator.acceptance_estimator.valid
-            assert prediction_args[6] is speculator.draft_token_confidence_probs
-            torch.testing.assert_close(prediction_args[14], prediction_mapping)
-            torch.testing.assert_close(prediction_args[16], prediction_step)
+        assert prediction_args[4] is speculator.acceptance_estimator.valid
+        assert prediction_args[6] is speculator.draft_token_confidence_probs
+        torch.testing.assert_close(prediction_args[14], prediction_mapping)
+        torch.testing.assert_close(prediction_args[16], prediction_step)
         feedback_args = kernels["_accumulate_kernel"].call_args.args
         assert feedback_args[2] is mapping
         assert feedback_args[3] is sampled
@@ -503,8 +497,6 @@ def test_adaptive_verification_estimator_lifecycle(monkeypatch, speculator_cls, 
 
 
 def _budget_inputs():
-    if vllm_version_is("0.35.0"):
-        return ({"a": 4, "b": 4}, {"a": [1, 2, 3], "b": [4, 5, 6]})
     return (np.array([4, 4]), np.array([3, 3]), np.array([0, 1]))
 
 
@@ -527,16 +519,13 @@ def test_adaptive_verification_budget(cpu_manager_resources, monkeypatch):
     assert manager.get_num_tokens(*budget_inputs) == 8
     manager.record_confidences(low, batch)
     assert manager.get_num_tokens(*budget_inputs) == 2
-    if vllm_version_is("0.35.0"):
-        assert manager._batch_budget == ({"a": 3, "b": 3}, {"a": 1, "b": 1}, 0)
-    else:
-        drafts, non_drafts, budget = manager._batch_budget
-        np.testing.assert_array_equal(drafts, [3, 3])
-        np.testing.assert_array_equal(non_drafts, [1, 1])
-        assert budget == 0
-        descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
-        assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
-        assert manager._batch_budget[2] == 3
+    drafts, non_drafts, budget = manager._batch_budget
+    np.testing.assert_array_equal(drafts, [3, 3])
+    np.testing.assert_array_equal(non_drafts, [1, 1])
+    assert budget == 0
+    descriptor = SimpleNamespace(cg_mode=CUDAGraphMode.FULL, num_tokens=5, max_query_len=4)
+    assert manager.refill_draft_budget(descriptor, SimpleNamespace(), 2, decode_graph_eligible=True) == 5
+    assert manager._batch_budget[2] == 3
 
 
 @pytest.mark.parametrize("budget", [0, 3, 6])
@@ -548,10 +537,7 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     tp_group.broadcast_object.side_effect = lambda value, src: value
     pcp_group = Mock()
     pcp_group.world_size = 2
-    if vllm_version_is("0.35.0"):
-        pcp_group.broadcast_object.side_effect = [leader_curves, budget]
-    else:
-        pcp_group.broadcast_object.side_effect = [(*leader_curves, 0.25), (budget, 0.5)]
+    pcp_group.broadcast_object.side_effect = [(*leader_curves, 0.25), (budget, 0.5)]
 
     def receive_leader_counts(capacities, src):
         capacities.copy_(torch.tensor([1, 2], dtype=torch.int32))
@@ -567,9 +553,8 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
 
     assert manager.get_num_tokens(*_budget_inputs()) == 2 + budget
     assert tp_group.broadcast_object.call_count == pcp_group.broadcast_object.call_count == 2
-    if not vllm_version_is("0.35.0"):
-        assert manager.kv_cost_ms_per_token == 0.25
-        assert manager._draft_stop_threshold == 0.5
+    assert manager.kv_cost_ms_per_token == 0.25
+    assert manager._draft_stop_threshold == 0.5
 
     # Substitute only the device-ranking kernel and async transfer. The real
     # reallocation method must broadcast counts before building both offsets.
@@ -579,8 +564,7 @@ def test_adaptive_verification_pcp_consensus(cpu_manager_resources, monkeypatch,
     monkeypatch.setattr(adaptive, "_assign_draft_token_budget_kernel", Mock(__getitem__=Mock(return_value=rank_drafts)))
     monkeypatch.setattr(adaptive, "async_tensor_h2d", lambda value, out: out.copy_(torch.as_tensor(value)))
     mapping = torch.tensor([0, 1])
-    inputs = (["a", "b"], mapping) if vllm_version_is("0.35.0") else (mapping,)
-    logits, queries, actual_budget, admitted = manager.reallocate_drafts(*inputs)
+    logits, queries, actual_budget, admitted = manager.reallocate_drafts(mapping)
     expected_offsets = {0: [0, 1, 2], 3: [0, 2, 5], 6: [0, 4, 8]}[budget]
     torch.testing.assert_close(queries, torch.tensor(expected_offsets, dtype=torch.int32))
     torch.testing.assert_close(logits, queries)
