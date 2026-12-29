@@ -574,6 +574,7 @@ def build_attn_state(
     num_scheduled_tokens,
     num_valid_tokens,
     kv_cache_config: KVCacheConfig | None = None,
+    prefill_runs_as_decode: np.ndarray | None = None,
 ):
     """Build attention state for npu's attention backend."""
     if vllm_config.model_config.runner_type == "pooling":
@@ -587,7 +588,16 @@ def build_attn_state(
         else:
             attn_state = AscendAttentionState.PrefillCacheHit
     elif np.array_equal(seq_lens_np[:num_reqs], num_scheduled_tokens):
-        attn_state = AscendAttentionState.PrefillNoCache
+        # A batch of fresh PCP decodes also has zero history. Ignore padding
+        # rows and keep the causal mask for multi-position MTP verification.
+        if num_reqs and prefill_runs_as_decode is not None and prefill_runs_as_decode[:num_reqs].all():
+            attn_state = (
+                AscendAttentionState.DecodeOnly
+                if np.all(num_scheduled_tokens == 1)
+                else AscendAttentionState.ChunkedPrefill
+            )
+        else:
+            attn_state = AscendAttentionState.PrefillNoCache
     # We assume it is the decode stage, where prefill occurs
     # but only one token is not hit in cache.
     elif np.all(num_scheduled_tokens == 1):

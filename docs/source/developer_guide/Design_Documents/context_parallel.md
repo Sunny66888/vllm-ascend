@@ -91,7 +91,9 @@ PCP rank 3:            [3][4]
 
 Each fragment keeps its original positions and computed-prefix length, so tail queries can attend to earlier chunks. Local buffers are padded for collectives. With PCP+DCP, ordinary prefills follow upstream PCP partitioning. Ranks skip empty fragments but still participate in KV gathers, even when they have only decode queries or padding.
 
-Model Runner V2 uses the decode layout when a request has a computed prefix and the step contains exactly one new prompt token after excluding speculative draft slots. The request keeps its prefill lifecycle. Dispatch and PCP partitioning use the same execution mask. PCP-only assigns the query to one rank, while PCP+DCP replicates the full query, including draft slots, on every rank. In a mixed batch, only requests that still run as prefill contribute to the prefill KV gather.
+Model Runner V2 uses the decode layout when a request has a computed prefix and the step contains exactly one new prompt token after excluding speculative draft slots. A complete one-token prompt with no computed prefix can also use the decode layout. Hybrid models need prefill to initialize recurrent state, and DeepSeek-V4.1 needs prefill for accuracy when PCP shards the output projection weights. The PD recompute policy remains separate.
+
+The request keeps its prefill lifecycle. Dispatch and PCP partitioning use the same execution mask. PCP-only assigns the query to one rank, while PCP+DCP replicates the full query, including draft slots, on every rank. In a mixed batch, only requests that still run as prefill contribute to the prefill KV gather.
 
 #### Decode: request ownership and cache shards
 

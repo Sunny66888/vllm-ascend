@@ -114,8 +114,8 @@ def split_flashmla_requests(common) -> tuple[int, int, int, int]:
     """Split real generation stages after the runner's stable phase ordering.
 
     Read only CPU scheduler metadata. Query length alone must never opt a
-    fresh prompt into FlashMLA; PCP supplies an explicit override for cached
-    one-token prompt tails.
+    fresh prompt into FlashMLA. PCP explicitly classifies eligible single-token
+    prompts and cached tails before the split.
     """
     flags = common.is_prefilling
     offsets = common.query_start_loc_cpu[: common.num_reqs + 1]

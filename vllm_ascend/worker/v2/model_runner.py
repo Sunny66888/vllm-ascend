@@ -1141,6 +1141,11 @@ class NPUModelRunner(GPUModelRunner):
             num_scheduled_tokens_np,
             num_valid_tokens,
             kv_cache_config=self.kv_cache_config,
+            prefill_runs_as_decode=(
+                batch_req_state.prefill_runs_as_decode_np
+                if self.pcp_manager is not None and self.pcp_manager.allow_fresh_decode
+                else None
+            ),
         )
 
         if num_draft_tokens_per_req is None:

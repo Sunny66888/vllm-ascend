@@ -35,6 +35,8 @@ from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention.utils import apply_prefill_as_decode_mask, has_requests_to_run_as_prefill
 from vllm_ascend.ops.rotary_embedding import update_cos_sin
 from vllm_ascend.utils import (
+    enable_pcp_o_proj_weight_sharding,
+    is_deepseek_v41,
     is_pd_decode_recompute_scheduler_enabled,
     vllm_version_is,
 )
@@ -142,6 +144,8 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    # Enabled only after model and cache initialization.
+    allow_fresh_decode: bool = False
 
     def __init__(
         self,
@@ -220,6 +224,17 @@ class AscendPCPManager(PCPManager):
         self.vllm_config = vllm_config
         self.kv_cache_config = kv_cache_config
         self.global_input_buffers = global_input_buffers
+        model = vllm_config.model_config
+        # TODO: Enable hybrid models once decode initializes recycled convolution
+        # and recurrent states. Prefill already handles missing initial state.
+        # TODO: Remove the V4.1 guard once sharded O projection matches prefill
+        # on raw single-token prompts (vllm-ascend#25104, discussion_r4996449284).
+        self.allow_fresh_decode = (
+            model.runner_type == "generate"
+            and not model.is_hybrid
+            and not is_pd_decode_recompute_scheduler_enabled(vllm_config)
+            and not (is_deepseek_v41(model.hf_config) and enable_pcp_o_proj_weight_sharding())
+        )
 
     def set_speculator(self, speculator: "DraftModelSpeculator") -> None:
         """Only target-dependent AR drafts consume the local prefill batch."""
@@ -234,7 +249,7 @@ class AscendPCPManager(PCPManager):
     # handoff once all supported versions use the same one-token rule for
     # dispatch and partitioning with both sharded and replicated PCP decode.
     def prepare_pcp_batch_req_state(self, batch_state):
-        """Run one-token prompt extensions with a computed prefix as PCP decode.
+        """Run eligible one-token prompt steps as PCP decode.
 
         Keep the prefill lifecycle intact. PCP-only assigns each decode to one
         rank, while PCP+DCP replicates it so every rank sees the full query.
@@ -250,7 +265,11 @@ class AscendPCPManager(PCPManager):
             num_new_tokens = num_new_tokens - num_draft_tokens
         one_token_ext = num_new_tokens == 1
         if not pd_recompute:
-            one_token_ext &= batch_state.num_computed_prefill_tokens_np > 0
+            eligible = batch_state.num_computed_prefill_tokens_np > 0
+            if self.allow_fresh_decode:
+                # A one-token first chunk of a longer prompt still needs prefill.
+                eligible |= (batch_state.prefill_len_np == 1) & (batch_state.num_computed_prefill_tokens_np == 0)
+            one_token_ext &= eligible
         prefill_runs_as_decode = batch_state.is_prefilling_np & one_token_ext
         if not prefill_runs_as_decode.any():
             return batch_state
@@ -444,6 +463,7 @@ class AscendPCPManager(PCPManager):
             local_batch.num_scheduled_tokens,
             local_batch.num_scheduled_tokens,
             kv_cache_config=self.kv_cache_config,
+            prefill_runs_as_decode=local_batch.prefill_runs_as_decode_np if self.allow_fresh_decode else None,
         )
         return local_batch
 

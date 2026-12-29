@@ -102,6 +102,8 @@ def _make_pcp_config(
             runner_type="generate",
             is_encoder_decoder=False,
             hf_text_config=hf_text_config,
+            hf_config=hf_text_config,
+            is_hybrid=False,
         ),
         lora_config=None,
         speculative_config=speculative_config,
@@ -1286,6 +1288,26 @@ class TestShortPrefillDispatch(TestCase):
                     max(4, tail),
                 )
 
+    def test_fresh_decode_safety_keeps_cached_tail_and_first_chunk_distinct(self):
+        batch = self.batch([1, 1, 1], [0, 127, 0], [True, True, True])._replace(prefill_len_np=np.array([1, 128, 128]))
+        for model_type, hybrid, sharded, allow_fresh in (
+            ("deepseek_v41", False, True, False),
+            ("deepseek_v41", False, False, True),
+            ("hybrid", True, False, False),
+            ("other", False, True, True),
+        ):
+            with self.subTest(model=model_type, sharded=sharded):
+                config = _make_pcp_config(CUDAGraphMode.NONE)
+                config.model_config.hf_config.model_type = model_type
+                config.model_config.is_hybrid = hybrid
+                manager = AscendPCPManager(2, 0, torch.device("cpu"), shard_decode_requests=True)
+                with patch("vllm_ascend.worker.v2.pcp_manager.enable_pcp_o_proj_weight_sharding", return_value=sharded):
+                    manager.set_runner_state(config, KVCacheConfig(0, [], []), MagicMock())
+                result = manager.prepare_pcp_batch_req_state(batch)
+                self.assertEqual(result.prefill_runs_as_decode_np.tolist(), [allow_fresh, True, False])
+                self.assertFalse(result.decode_graph_eligible)
+                self.assertTrue(result.is_prefilling_np.all())
+
     def test_pd_recompute_replicates_one_prompt_token_with_draft_tokens(self):
         config = _make_pcp_config(CUDAGraphMode.NONE)
         config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, decode_context_parallel_size=8)
@@ -1348,7 +1370,7 @@ class TestShortPrefillDispatch(TestCase):
         for step, next_batch in (
             ("dummy", None),
             ("decode", self.batch([1, 1], [128, 128], [False, False])),
-            ("fresh", self.batch([1, 1], [0, 128], [True, False])),
+            ("first_chunk", self.batch([1, 1], [0, 128], [True, False])._replace(prefill_len_np=np.array([8, 128]))),
             ("multi_token", self.batch([2, 1], [126, 128], [True, False])),
         ):
             with self.subTest(step=step):

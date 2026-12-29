@@ -353,21 +353,26 @@ def test_gather_batch_preserves_pd_tail_and_flashmla_request_order(uses_flashmla
 
 
 @pytest.mark.parametrize(
-    "dcp_size,computed_prefill,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
+    "dcp_size,computed_prefill,prompt_len,draft_tokens,expected_mask,expected_graph_eligible,expected_dispatch_tokens",
     [
-        (1, 127, 0, [True, False], True, 1),
-        (1, 127, 3, [True, False], True, 4),
-        (1, 0, 0, None, False, 2),
-        (1, 0, 3, None, False, 6),
-        (2, 127, 0, [True, False], True, 2),
-        (2, 127, 5, [True, False], True, 12),
-        (2, 0, 5, None, False, 10),
+        (1, 127, 128, 0, [True, False], True, 1),
+        (1, 127, 128, 3, [True, False], True, 4),
+        (1, 0, 128, 0, None, False, 2),
+        (1, 0, 128, 3, None, False, 6),
+        (1, 0, 1, 0, [True, False], True, 1),
+        (1, 0, 1, 3, [True, False], True, 4),
+        (2, 127, 128, 0, [True, False], True, 2),
+        (2, 127, 128, 5, [True, False], True, 12),
+        (2, 0, 128, 5, None, False, 10),
+        (2, 0, 1, 0, [True, False], True, 2),
+        (2, 0, 1, 5, [True, False], True, 12),
     ],
 )
 @pytest.mark.parametrize("backend", ["mla", "flashmla", "other"])
-def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
+def test_gather_pcp_classifies_one_token_prefill_as_decode(
     dcp_size,
     computed_prefill,
+    prompt_len,
     expected_mask,
     expected_graph_eligible,
     expected_dispatch_tokens,
@@ -392,11 +397,13 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
         shard_decode_requests=dcp_size == 1,
         dcp_world_size=dcp_size,
     )
-    runner.pcp_manager.vllm_config = runner.vllm_config
+    runner.model_config.runner_type = "generate"
+    runner.model_config.is_hybrid = False
+    runner.pcp_manager.set_runner_state(runner.vllm_config, runner.kv_cache_config, runner.input_buffers)
     batch_state = _make_batch_state(
         [computed_prefill, 128],
         [1 + draft_tokens] * 2,
-        [128 if computed_prefill else 1, 128],
+        [prompt_len, 128],
         draft_tokens,
     )._replace(
         prefill_runs_as_decode_np=None,
@@ -406,7 +413,7 @@ def test_gather_pcp_classifies_only_cached_one_token_prefill_as_decode(
     with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch_state, None)):
         gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
 
-    order = [1, 0] if backend == "flashmla" and computed_prefill == 0 else [0, 1]
+    order = [1, 0] if backend == "flashmla" and expected_mask is None else [0, 1]
     np.testing.assert_array_equal(gathered.is_prefilling_np, batch_state.is_prefilling_np[order])
     if expected_mask is None:
         assert gathered.prefill_runs_as_decode_np is None

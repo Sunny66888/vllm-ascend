@@ -297,6 +297,29 @@ def test_dsv3_2_sfa_pcp_dcp_model_runner_v2_graph_accuracy() -> None:
         assert outputs[1].prompt_token_ids == token_ids
         assert outputs[1].num_cached_tokens == 0
 
+        # Raw IDs keep the prompt at one token. Only one DCP rank owns its KV.
+        fresh_ids = token_ids[:1]
+        fresh = runner.model.generate(
+            [TokensPrompt(prompt_token_ids=fresh_ids)],
+            SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True),
+            use_tqdm=False,
+        )[0]
+        assert fresh.prompt_token_ids == fresh_ids and fresh.num_cached_tokens == 0
+        generated = fresh.outputs[0].token_ids
+        assert fresh.finished and len(generated) == case.max_tokens
+
+        # Regular prefill on [x, y] must rank the first prediction y at the top, including ties.
+        control = runner.model.generate(
+            [TokensPrompt(prompt_token_ids=[fresh_ids[0], generated[0]])],
+            SamplingParams(temperature=0.0, max_tokens=case.max_tokens - 1, ignore_eos=True, prompt_logprobs=1),
+            use_tqdm=False,
+        )[0]
+        assert control.num_cached_tokens == 0 and control.prompt_logprobs is not None
+        scores = control.prompt_logprobs[1]
+        assert scores is not None
+        assert scores[generated[0]].logprob == max(score.logprob for score in scores.values())
+        assert control.finished and control.outputs[0].token_ids == generated[1:]
+
         # One DCP block leaves a one-token tail plus five MTP slots, or a two-token prefill.
         prefix_len = case.runner_kwargs["block_size"] * case.runner_kwargs["decode_context_parallel_size"]
         params = SamplingParams(temperature=0.0, max_tokens=case.max_tokens, ignore_eos=True)

@@ -3217,6 +3217,29 @@ def test_sfa_indexer_li_c4_allocates_and_reshapes_scale_views(monkeypatch):
     assert indexer_scale.dtype == torch.float8_e8m0fnu
 
 
+@pytest.mark.parametrize(
+    "width,overrides,expected",
+    [
+        (1, [True, True, False], "DecodeOnly"),
+        (6, [True, True], "ChunkedPrefill"),
+        (1, [True, False], "PrefillNoCache"),
+        (1, None, "PrefillNoCache"),
+    ],
+)
+def test_fresh_pcp_attention_state(width, overrides, expected):
+    config = SimpleNamespace(model_config=SimpleNamespace(runner_type="generate"))
+    scheduled = np.full(2, width, dtype=np.int32)
+    state = attn_utils.build_attn_state(
+        config,
+        scheduled,
+        2,
+        scheduled,
+        np.ones(2, dtype=np.int32),
+        prefill_runs_as_decode=None if overrides is None else np.array(overrides),
+    )
+    assert state is getattr(attn_utils.AscendAttentionState, expected)
+
+
 def test_attn_state_mla_spec_and_metadata_wrappers(monkeypatch):
     pooling_encoder = SimpleNamespace(
         model_config=SimpleNamespace(runner_type="pooling"),
