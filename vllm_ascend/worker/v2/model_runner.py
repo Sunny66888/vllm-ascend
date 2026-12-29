@@ -76,9 +76,10 @@ from vllm_ascend.ascend_forward_context import (
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
 from vllm_ascend.attention.backend_selector import QWEN_FA3_TARGETS
 from vllm_ascend.attention.fa_v1 import AscendFlashAttentionBackend
-from vllm_ascend.attention.flashmla import prepare_flashmla_batch_req_state, target_attn_groups_without_draft_flashmla
+from vllm_ascend.attention.flashmla import target_attn_groups_without_draft_flashmla
 from vllm_ascend.attention.mla_v1 import AscendMLABackend
 from vllm_ascend.attention.mxfp_v_scale import MXFPScalePages
+from vllm_ascend.attention.utils import prepare_attention_batch_req_state
 from vllm_ascend.core.kv_cache_interface import is_circular_kv_cache_spec
 from vllm_ascend.distributed.expert_transfer import expert_offload_utils as expert_offload
 from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context import (
@@ -1040,10 +1041,13 @@ class NPUModelRunner(GPUModelRunner):
                         single_token_prompt if tail_mask is None else tail_mask | single_token_prompt
                     ),
                 )
-        if self._target_uses_flashmla and batch_state is not None:
-            # The backend order must precede derived inputs and graph dispatch.
+        # TODO: Drop standalone DCP ordering once vLLM orders effective decodes
+        # before equal-length prefills. PCP already orders its local segments.
+        if batch_state is not None and (
+            self._target_uses_flashmla or (batch_state.has_prefill and self.pcp_manager is None and self.dcp_size > 1)
+        ):
             req_ids = batch_state.req_ids
-            batch_state, uniform_token_count = prepare_flashmla_batch_req_state(batch_state, uniform_token_count)
+            batch_state, uniform_token_count = prepare_attention_batch_req_state(batch_state, uniform_token_count)
             if (
                 self.adaptive_verification is not None
                 and batch_state.num_draft_tokens_np is not None

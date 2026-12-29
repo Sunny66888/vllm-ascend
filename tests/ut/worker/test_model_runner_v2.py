@@ -454,11 +454,37 @@ def test_gather_pcp_flashmla_keeps_dispatch_mask_in_final_request_order():
     assert manager.get_num_tokens_for_dispatch(gathered.num_scheduled_tokens, gathered.is_prefilling_np) == 10
 
 
-def test_flashmla_reorders_adaptive_budget_with_requests():
+@pytest.mark.parametrize("draft_tokens", [0, 5])
+@pytest.mark.parametrize("fresh_first", [False, True])
+def test_standalone_dcp_orders_equal_length_cached_tail_before_fresh_prompt(draft_tokens, fresh_first):
     runner = _make_runner()
-    runner._target_uses_flashmla = True
+    runner.dcp_size = 2
+    computed, lengths = ([0, 127], [1, 128]) if fresh_first else ([127, 0], [128, 1])
+    batch = _make_batch_state(computed, [1 + draft_tokens] * 2, lengths, draft_tokens)._replace(
+        max_seq_len_np=np.array([256, 512], dtype=np.int32)
+    )
+    with patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(batch, None)):
+        gathered, uniform = runner.gather_batch_req_state(SimpleNamespace(), False)
+
+    order = [1, 0] if fresh_first else [0, 1]
+    assert gathered.req_ids == [batch.req_ids[i] for i in order]
+    np.testing.assert_array_equal(gathered.prefill_runs_as_decode_np, [True, False])
+    for field in batch._fields:
+        values = getattr(batch, field)
+        if isinstance(values, np.ndarray):
+            np.testing.assert_array_equal(getattr(gathered, field), values[order])
+    assert uniform is None and not gathered.decode_graph_eligible
+    if not fresh_first:
+        assert gathered is batch
+
+
+@pytest.mark.parametrize("uses_flashmla,dcp_size", [(True, 1), (False, 2)])
+def test_reorders_adaptive_budget_with_requests(uses_flashmla, dcp_size):
+    runner = _make_runner()
+    runner._target_uses_flashmla = uses_flashmla
+    runner.dcp_size = dcp_size
     # Upstream sorts rows with drafts first, then favors the full decode length (4).
-    # The fresh one-token prompt has three placeholders but remains a FlashMLA prefill.
+    # The fresh one-token prompt has three placeholders but remains a prefill.
     batch = _make_batch_state([0, 64, 0, 128], [4, 2, 4, 1], [1, 64, 4, 128])._replace(
         num_tokens=9,  # Seven base tokens plus two of the four scheduled drafts.
         num_draft_tokens_np=np.array([3, 1, 0, 0], dtype=np.int32),
@@ -501,7 +527,7 @@ def test_gather_dummy_batch_bypasses_flashmla(uses_flashmla):
     scheduler_output = SimpleNamespace()
     with (
         patch.object(GPUModelRunner, "gather_batch_req_state", return_value=(None, 4)) as parent,
-        patch("vllm_ascend.worker.v2.model_runner.prepare_flashmla_batch_req_state") as prepare,
+        patch("vllm_ascend.worker.v2.model_runner.prepare_attention_batch_req_state") as prepare,
     ):
         assert runner.gather_batch_req_state(scheduler_output, True) == (None, 4)
 

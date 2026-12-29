@@ -46,6 +46,7 @@ from vllm_ascend.utils import (
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.model_runner import BatchReqState
 
     from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext
 
@@ -64,6 +65,44 @@ def apply_prefill_as_decode_mask(
             f"Prefill-as-decode mask must match the request phase mask: {override.shape} != {flags.shape}."
         )
     return flags & ~override
+
+
+def prepare_attention_batch_req_state(
+    batch_state: "BatchReqState", uniform_token_count: int | None
+) -> tuple["BatchReqState", int | None]:
+    """Place effective decodes before prefills for FlashMLA and standalone DCP.
+
+    Keep the scheduler's phase and the order within each group. Positions,
+    KV slots and sampling indices are derived from the reordered batch.
+    """
+    effective_is_prefilling = apply_prefill_as_decode_mask(
+        batch_state.is_prefilling_np, getattr(batch_state, "prefill_runs_as_decode_np", None)
+    )
+    # Avoid permuting per-request arrays when the batch is already ordered.
+    if np.any(effective_is_prefilling[:-1] & ~effective_is_prefilling[1:]):
+        order = np.argsort(effective_is_prefilling, kind="stable")
+        reordered_fields: dict[str, Any] = dict(
+            req_ids=[batch_state.req_ids[index] for index in order],
+            num_scheduled_tokens=batch_state.num_scheduled_tokens[order],
+            idx_mapping_np=batch_state.idx_mapping_np[order],
+            prefill_len_np=batch_state.prefill_len_np[order],
+            num_computed_prefill_tokens_np=batch_state.num_computed_prefill_tokens_np[order],
+            is_prefilling_np=batch_state.is_prefilling_np[order],
+        )
+        # Main carries additional per-request arrays; release lanes may omit them.
+        for field in ("num_draft_tokens_np", "prefill_runs_as_decode_np", "max_seq_len_np"):
+            if field in batch_state._fields:
+                values = getattr(batch_state, field)
+                reordered_fields[field] = values[order] if values is not None else None
+        batch_state = batch_state._replace(**reordered_fields)
+    if effective_is_prefilling.any():
+        if getattr(batch_state, "decode_graph_eligible", False):
+            batch_state = batch_state._replace(decode_graph_eligible=False)
+        uniform_token_count = None
+    elif not getattr(batch_state, "decode_graph_eligible", True):
+        # A PD recompute override alone cannot relax the upstream graph gate.
+        uniform_token_count = None
+    return batch_state, uniform_token_count
 
 
 def has_requests_to_run_as_prefill(batch: "InputBatch") -> bool:
